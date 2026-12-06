@@ -41,6 +41,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   const [speechVoice, setSpeechVoice] = useState(() => localStorage.getItem('assistant-speech-voice') || 'marin')
   const [draft, setDraft] = useState(null)
   const [savingDraft, setSavingDraft] = useState(false)
+  const [aiStatus, setAiStatus] = useState(null)
   const recorderRef = useRef(null)
   const speechAudioRef = useRef(null)
   const speechAudioURLRef = useRef(null)
@@ -82,6 +83,13 @@ export default function Assistant({ isAdmin, setTab, reload }) {
     startVoiceInputRef.current = startVoiceInput
     submitMessageRef.current = submitMessage
   })
+
+  useEffect(() => {
+    if (!open) return
+    api('/assistant/status')
+      .then(setAiStatus)
+      .catch(() => setAiStatus(null))
+  }, [open])
 
   function readAttachment(file) {
     return new Promise((resolve, reject) => {
@@ -531,7 +539,10 @@ export default function Assistant({ isAdmin, setTab, reload }) {
 
           <form className="assistant-composer" onSubmit={sendMessage}>
             <p className="assistant-privacy">
-              Voice recordings, messages, files, and web searches go to OpenAI; usage may incur API charges. Voice replies are AI-generated.
+              {aiStatus?.configured
+                ? 'Gemini is connected. Voice recordings, messages, files, and web searches are processed by Google Gemini.'
+                : 'Gemini is not connected. Set GEMINI_API_KEY on the backend to enable the AI assistant.'}
+              {' '}Voice replies are AI-generated.
             </p>
             {attachments.length > 0 && (
               <div className="assistant-selected-files">

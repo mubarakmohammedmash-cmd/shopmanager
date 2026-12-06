@@ -5,6 +5,12 @@ if [ -d "$HOME/tools/node-v22.14.0-linux-x64/bin" ]; then
 fi
 cd "$(dirname "$0")"
 
+if [ -f .env ]; then
+    set -a
+    . ./.env
+    set +a
+fi
+
 backend_pid=
 frontend_pid=
 use_process_groups=false

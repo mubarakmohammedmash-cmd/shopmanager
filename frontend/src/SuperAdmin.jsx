@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { api, when } from './api.js'
+import { api, naira, when } from './api.js'
 
 export default function SuperAdminScreen({ notify, currentUserId }) {
   const [users, setUsers] = useState(null)
   const [search, setSearch] = useState('')
   const [busyId, setBusyId] = useState(null)
   const [loadError, setLoadError] = useState('')
+  const [summary, setSummary] = useState(null)
 
   const loadUsers = useCallback(async () => {
     setLoadError('')
     try {
-      setUsers(await api('/superadmin/users'))
+      const [nextUsers, nextSummary] = await Promise.all([
+        api('/superadmin/users'),
+        api('/superadmin/summary'),
+      ])
+      setUsers(nextUsers)
+      setSummary(nextSummary)
     } catch (error) {
       setLoadError(error.message)
       notify(error.message, 'error')
@@ -59,16 +65,28 @@ export default function SuperAdminScreen({ notify, currentUserId }) {
         <p className="muted">Manage user access across every store. Disabling an account preserves its sales history and revokes active sessions.</p>
         <div className="stats">
           <div className="stat">
-            <span>All users</span>
-            <strong>{users ? users.length : '—'}</strong>
-          </div>
-          <div className="stat">
-            <span>Active users</span>
-            <strong>{users ? users.filter((user) => user.active).length : '—'}</strong>
-          </div>
-          <div className="stat">
             <span>Stores</span>
-            <strong>{users ? new Set(users.map((user) => user.store_id)).size : '—'}</strong>
+            <strong>{summary ? summary.stores : '—'}</strong>
+          </div>
+          <div className="stat good">
+            <span>Active users</span>
+            <strong>{summary ? `${summary.active_users}/${summary.users}` : '—'}</strong>
+          </div>
+          <div className="stat">
+            <span>Completed sales</span>
+            <strong>{summary ? summary.sales : '—'}</strong>
+          </div>
+          <div className="stat good">
+            <span>Total revenue</span>
+            <strong>{summary ? naira(summary.revenue_kobo) : '—'}</strong>
+          </div>
+          <div className="stat">
+            <span>Products</span>
+            <strong>{summary ? summary.products : '—'}</strong>
+          </div>
+          <div className="stat bad">
+            <span>Low stock</span>
+            <strong>{summary ? summary.low_stock : '—'}</strong>
           </div>
         </div>
       </div>

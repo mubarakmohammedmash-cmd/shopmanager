@@ -288,6 +288,8 @@ func requiredRole(r *http.Request) string {
 		return "any"
 	case m == "POST" && p == "/assistant/speech":
 		return "any"
+	case m == "GET" && p == "/assistant/status":
+		return "public"
 	case m == "GET" && p == "/expenses":
 		return "any"
 	case m == "POST" && p == "/expenses":
@@ -697,6 +699,49 @@ type SuperAdminUserRow struct {
 	CreatedAt string `json:"created_at"`
 }
 
+type SuperAdminSummary struct {
+	Stores      int   `json:"stores"`
+	Users       int   `json:"users"`
+	ActiveUsers int   `json:"active_users"`
+	Sales       int   `json:"sales"`
+	RevenueKobo int64 `json:"revenue_kobo"`
+	Products    int   `json:"products"`
+	LowStock    int   `json:"low_stock"`
+}
+
+func superAdminSummary(w http.ResponseWriter, r *http.Request) {
+	var summary SuperAdminSummary
+	if err := db.QueryRow(`SELECT COUNT(*) FROM stores`).Scan(&summary.Stores); err != nil {
+		http.Error(w, "failed to load stores", http.StatusInternalServerError)
+		return
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&summary.Users); err != nil {
+		http.Error(w, "failed to load users", http.StatusInternalServerError)
+		return
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE active = 1`).Scan(&summary.ActiveUsers); err != nil {
+		http.Error(w, "failed to load active users", http.StatusInternalServerError)
+		return
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sales`).Scan(&summary.Sales); err != nil {
+		http.Error(w, "failed to load sales", http.StatusInternalServerError)
+		return
+	}
+	if err := db.QueryRow(`SELECT COALESCE(SUM(total), 0) FROM sales`).Scan(&summary.RevenueKobo); err != nil {
+		http.Error(w, "failed to load revenue", http.StatusInternalServerError)
+		return
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM products`).Scan(&summary.Products); err != nil {
+		http.Error(w, "failed to load products", http.StatusInternalServerError)
+		return
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM products WHERE stock <= low_stock_level`).Scan(&summary.LowStock); err != nil {
+		http.Error(w, "failed to load low stock", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, summary)
+}
+
 func listAllUsers(w http.ResponseWriter, r *http.Request) {
 	rows, err := db.Query(`SELECT u.id, u.username, u.role, s.id, s.name, u.active, u.created_at
 		FROM users u JOIN stores s ON s.id = u.store_id
@@ -804,6 +849,7 @@ func registerAuthRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /users", createUser)
 	mux.HandleFunc("POST /users/{id}/password", resetPassword)
 	mux.HandleFunc("POST /users/{id}/active", setActive)
+	mux.HandleFunc("GET /superadmin/summary", superAdminSummary)
 	mux.HandleFunc("GET /superadmin/users", listAllUsers)
 	mux.HandleFunc("POST /superadmin/users/{id}/active", setGlobalUserActive)
 }

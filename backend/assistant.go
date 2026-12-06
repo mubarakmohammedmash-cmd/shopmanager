@@ -94,6 +94,30 @@ type openAIChatResponse struct {
 	} `json:"choices"`
 }
 
+type geminiResponse struct {
+	Candidates []struct {
+		Content struct {
+			Parts []struct {
+				Text         string          `json:"text"`
+				FunctionCall *geminiFunction `json:"functionCall"`
+			} `json:"parts"`
+		} `json:"content"`
+		GroundingMetadata struct {
+			GroundingChunks []struct {
+				Web struct {
+					URI   string `json:"uri"`
+					Title string `json:"title"`
+				} `json:"web"`
+			} `json:"groundingChunks"`
+		} `json:"groundingMetadata"`
+	} `json:"candidates"`
+}
+
+type geminiFunction struct {
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
+}
+
 type openAIResponsesResponse struct {
 	OutputText string `json:"output_text"`
 	Output     []struct {
@@ -130,15 +154,29 @@ var assistantSpeechVoices = map[string]bool{
 	"sage": true, "shimmer": true, "verse": true,
 }
 
+func assistantStatus(w http.ResponseWriter, r *http.Request) {
+	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configured": apiKey != "",
+		"provider":   "Gemini",
+	})
+}
+
 var assistantRateLimit = struct {
 	sync.Mutex
 	requests map[int64][]time.Time
 }{requests: make(map[int64][]time.Time)}
 
 func assistantChat(w http.ResponseWriter, r *http.Request) {
-	apiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 	if apiKey == "" {
-		http.Error(w, "The AI assistant is not configured. Set OPENAI_API_KEY on the backend.", http.StatusServiceUnavailable)
+		apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+	}
+	if apiKey == "" {
+		http.Error(w, "The AI assistant is not configured. Set GEMINI_API_KEY on the backend.", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -177,103 +215,72 @@ func assistantChat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "The assistant is receiving too many requests. Please wait a minute and try again.", http.StatusTooManyRequests)
 		return
 	}
-	if len(preparedAttachments) > 0 || input.WebSearch {
-		response, err := requestOpenAIResponses(r.Context(), apiKey,
-			assistantResponsesInput(input.Messages, preparedAttachments),
-			assistantSystemPrompt(u), input.WebSearch)
-		if err != nil {
-			log.Printf("AI assistant multimodal request failed for user %d: %v", u.ID, err)
-			http.Error(w, "The AI assistant could not complete the request. Please try again.", http.StatusBadGateway)
-			return
-		}
-		reply, citations := responseTextAndCitations(response)
-		if reply == "" {
-			http.Error(w, "The AI assistant returned no response. Please try again.", http.StatusBadGateway)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"reply":     reply,
-			"action":    assistantAction{},
-			"citations": citations,
-		})
-		return
-	}
-	messages := make([]map[string]any, 0, len(input.Messages)+1)
-	messages = append(messages, map[string]any{
-		"role":    "system",
-		"content": assistantSystemPrompt(u),
-	})
-	for _, message := range input.Messages {
-		messages = append(messages, map[string]any{
-			"role":    message.Role,
-			"content": message.Content,
-		})
-	}
-
 	action := assistantAction{}
+	contents := geminiContents(input.Messages, preparedAttachments)
 	for round := 0; round < maxAssistantToolRounds; round++ {
-		response, err := requestOpenAI(r.Context(), apiKey, messages, assistantTools(u.Role))
+		response, err := requestGemini(r.Context(), apiKey, contents, assistantSystemPrompt(u), geminiTools(u.Role), input.WebSearch)
 		if err != nil {
 			log.Printf("AI assistant request failed for user %d: %v", u.ID, err)
 			http.Error(w, "The AI assistant could not complete the request. Please try again.", http.StatusBadGateway)
 			return
 		}
-		if len(response.Choices) == 0 {
+		if len(response.Candidates) == 0 {
 			http.Error(w, "The AI assistant returned no response. Please try again.", http.StatusBadGateway)
 			return
 		}
 
-		message := response.Choices[0].Message
-		if len(message.ToolCalls) == 0 {
+		parts := response.Candidates[0].Content.Parts
+		var replyParts []string
+		var functionCalls []geminiFunction
+		for _, part := range parts {
+			if strings.TrimSpace(part.Text) != "" {
+				replyParts = append(replyParts, strings.TrimSpace(part.Text))
+			}
+			if part.FunctionCall != nil {
+				functionCalls = append(functionCalls, *part.FunctionCall)
+			}
+		}
+		if len(functionCalls) == 0 {
+			reply := strings.TrimSpace(strings.Join(replyParts, "\n"))
+			if reply == "" {
+				http.Error(w, "The AI assistant returned no response. Please try again.", http.StatusBadGateway)
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
-				"reply":  message.Content,
-				"action": action,
+				"reply": reply, "action": action, "citations": geminiCitations(response),
 			})
 			return
 		}
 
-		toolCalls := make([]map[string]any, 0, len(message.ToolCalls))
-		for _, call := range message.ToolCalls {
-			toolCalls = append(toolCalls, map[string]any{
-				"id":   call.ID,
-				"type": call.Type,
-				"function": map[string]string{
-					"name":      call.Function.Name,
-					"arguments": call.Function.Arguments,
-				},
-			})
-		}
-		messages = append(messages, map[string]any{
-			"role":       "assistant",
-			"content":    message.Content,
-			"tool_calls": toolCalls,
-		})
-
-		for _, call := range message.ToolCalls {
-			result, err := runAssistantTool(u, call.Function.Name, call.Function.Arguments, &action)
+		modelParts := make([]map[string]any, 0, len(functionCalls))
+		responseParts := make([]map[string]any, 0, len(functionCalls))
+		for _, call := range functionCalls {
+			modelParts = append(modelParts, map[string]any{"functionCall": map[string]any{"name": call.Name, "args": call.Args}})
+			arguments, err := json.Marshal(call.Args)
+			if err != nil {
+				http.Error(w, "Could not prepare assistant tool request", http.StatusInternalServerError)
+				return
+			}
+			result, err := runAssistantTool(u, call.Name, string(arguments), &action)
 			if err != nil {
 				result = map[string]string{"error": err.Error()}
 			}
-			encoded, err := json.Marshal(result)
-			if err != nil {
-				http.Error(w, "Could not prepare assistant tool result", http.StatusInternalServerError)
-				return
-			}
-			messages = append(messages, map[string]any{
-				"role":         "tool",
-				"tool_call_id": call.ID,
-				"content":      string(encoded),
-			})
+			responseParts = append(responseParts, map[string]any{"functionResponse": map[string]any{"name": call.Name, "response": result}})
 		}
+		contents = append(contents, map[string]any{"role": "model", "parts": modelParts})
+		contents = append(contents, map[string]any{"role": "user", "parts": responseParts})
 	}
 
 	http.Error(w, "The AI assistant reached its tool-call limit. Please try a more specific request.", http.StatusBadGateway)
 }
 
 func assistantTranscribe(w http.ResponseWriter, r *http.Request) {
-	apiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 	if apiKey == "" {
-		http.Error(w, "The AI assistant is not configured. Set OPENAI_API_KEY on the backend.", http.StatusServiceUnavailable)
+		apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+	}
+	if apiKey == "" {
+		http.Error(w, "The AI assistant is not configured. Set GEMINI_API_KEY on the backend.", http.StatusServiceUnavailable)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxAssistantAudioSize+(1<<20))
@@ -316,7 +323,7 @@ func assistantTranscribe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "The assistant is receiving too many requests. Please wait a minute and try again.", http.StatusTooManyRequests)
 		return
 	}
-	transcription, err := requestOpenAITranscription(r.Context(), apiKey, filename, data)
+	transcription, err := requestGeminiTranscription(r.Context(), apiKey, filename, data)
 	if err != nil {
 		log.Printf("AI assistant transcription failed for user %d: %v", u.ID, err)
 		http.Error(w, "Could not transcribe the recording. Please try again or type your message.", http.StatusBadGateway)
@@ -328,6 +335,149 @@ func assistantTranscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"text": text})
+}
+
+func requestGeminiTranscription(ctx context.Context, apiKey, filename string, data []byte) (openAITranscriptionResponse, error) {
+	var result openAITranscriptionResponse
+	extension := strings.ToLower(filepath.Ext(filename))
+	mimeTypes := map[string]string{
+		".webm": "audio/webm", ".mp4": "audio/mp4", ".m4a": "audio/mp4",
+		".mp3": "audio/mpeg", ".mpeg": "audio/mpeg", ".mpga": "audio/mpeg",
+		".wav": "audio/wav", ".ogg": "audio/ogg", ".flac": "audio/flac",
+	}
+	mimeType := mimeTypes[extension]
+	if mimeType == "" {
+		return result, errors.New("unsupported audio format")
+	}
+	body := map[string]any{
+		"contents": []map[string]any{{"role": "user", "parts": []map[string]any{
+			{"text": "Transcribe this audio exactly. Return only the spoken text, with no explanation or formatting."},
+			{"inline_data": map[string]string{"mime_type": mimeType, "data": base64.StdEncoding.EncodeToString(data)}},
+		}}},
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return result, fmt.Errorf("encode Gemini transcription request: %w", err)
+	}
+	model := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
+	if model == "" {
+		model = "gemini-3.5-flash-lite"
+	}
+	url := fmt.Sprintf("%s/%s:generateContent", strings.TrimRight(assistantGeminiAPIURL, "/"), model)
+	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, url, bytes.NewReader(encoded))
+	if err != nil {
+		return result, fmt.Errorf("create Gemini transcription request: %w", err)
+	}
+	request.Header.Set("x-goog-api-key", apiKey)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return result, fmt.Errorf("call Gemini transcription API: %w", err)
+	}
+	defer response.Body.Close()
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024))
+	if err != nil {
+		return result, fmt.Errorf("read Gemini transcription result: %w", err)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return result, fmt.Errorf("Gemini transcription API returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseBody)))
+	}
+	var transcription geminiResponse
+	if err := json.Unmarshal(responseBody, &transcription); err != nil {
+		return result, fmt.Errorf("decode Gemini transcription result: %w", err)
+	}
+	for _, candidate := range transcription.Candidates {
+		for _, part := range candidate.Content.Parts {
+			if strings.TrimSpace(part.Text) != "" {
+				result.Text = strings.TrimSpace(part.Text)
+				return result, nil
+			}
+		}
+	}
+	return result, nil
+}
+
+func requestGeminiSpeech(ctx context.Context, apiKey, text, voice string) ([]byte, error) {
+	geminiVoices := map[string]string{
+		"alloy": "Zephyr", "ash": "Fenrir", "ballad": "Leda", "coral": "Aoede",
+		"echo": "Charon", "marin": "Kore", "cedar": "Puck", "nova": "Zephyr",
+		"onyx": "Orus", "sage": "Kore", "shimmer": "Aoede", "verse": "Leda",
+	}
+	geminiVoice := geminiVoices[strings.ToLower(strings.TrimSpace(voice))]
+	if geminiVoice == "" {
+		geminiVoice = "Kore"
+	}
+	model := strings.TrimSpace(os.Getenv("GEMINI_TTS_MODEL"))
+	if model == "" {
+		model = "gemini-2.5-flash-preview-tts"
+	}
+	body := map[string]any{
+		"contents": []map[string]any{{"role": "user", "parts": []map[string]string{{"text": text}}}},
+		"generationConfig": map[string]any{
+			"responseModalities": []string{"AUDIO"},
+			"speechConfig": map[string]any{
+				"voiceConfig": map[string]any{"prebuiltVoiceConfig": map[string]string{"voiceName": geminiVoice}},
+			},
+		},
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("encode Gemini speech request: %w", err)
+	}
+	url := fmt.Sprintf("%s/%s:generateContent", strings.TrimRight(assistantGeminiAPIURL, "/"), model)
+	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, url, bytes.NewReader(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("create Gemini speech request: %w", err)
+	}
+	request.Header.Set("x-goog-api-key", apiKey)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("call Gemini speech API: %w", err)
+	}
+	defer response.Body.Close()
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 10<<20+1))
+	if err != nil {
+		return nil, fmt.Errorf("read Gemini speech result: %w", err)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, fmt.Errorf("Gemini speech API returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseBody)))
+	}
+	var speech struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					InlineData struct {
+						MimeType string `json:"mimeType"`
+						Data     string `json:"data"`
+					} `json:"inlineData"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(responseBody, &speech); err != nil {
+		return nil, fmt.Errorf("decode Gemini speech result: %w", err)
+	}
+	for _, candidate := range speech.Candidates {
+		for _, part := range candidate.Content.Parts {
+			if part.InlineData.Data == "" {
+				continue
+			}
+			audio, err := base64.StdEncoding.DecodeString(part.InlineData.Data)
+			if err != nil {
+				return nil, fmt.Errorf("decode Gemini speech audio: %w", err)
+			}
+			if len(audio) == 0 || len(audio) > 10<<20 {
+				return nil, errors.New("speech audio response is empty or too large")
+			}
+			return audio, nil
+		}
+	}
+	return nil, errors.New("Gemini returned no speech audio")
 }
 
 func requestOpenAITranscription(ctx context.Context, apiKey, filename string, data []byte) (openAITranscriptionResponse, error) {
@@ -375,9 +525,12 @@ func requestOpenAITranscription(ctx context.Context, apiKey, filename string, da
 }
 
 func assistantSpeech(w http.ResponseWriter, r *http.Request) {
-	apiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 	if apiKey == "" {
-		http.Error(w, "The AI assistant is not configured. Set OPENAI_API_KEY on the backend.", http.StatusServiceUnavailable)
+		apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+	}
+	if apiKey == "" {
+		http.Error(w, "The AI assistant is not configured. Set GEMINI_API_KEY on the backend.", http.StatusServiceUnavailable)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
@@ -393,7 +546,7 @@ func assistantSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 	input.Voice = strings.ToLower(strings.TrimSpace(input.Voice))
 	if input.Voice == "" {
-		input.Voice = strings.TrimSpace(os.Getenv("OPENAI_TTS_VOICE"))
+		input.Voice = strings.TrimSpace(os.Getenv("GEMINI_TTS_VOICE"))
 		if input.Voice == "" {
 			input.Voice = "marin"
 		}
@@ -408,7 +561,7 @@ func assistantSpeech(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "The assistant is receiving too many requests. Please wait a minute and try again.", http.StatusTooManyRequests)
 		return
 	}
-	audio, err := requestOpenAISpeech(r.Context(), apiKey, input.Text, input.Voice)
+	audio, err := requestGeminiSpeech(r.Context(), apiKey, input.Text, input.Voice)
 	if err != nil {
 		log.Printf("AI assistant speech generation failed for user %d: %v", u.ID, err)
 		http.Error(w, "Could not generate spoken reply. Please try again.", http.StatusBadGateway)
@@ -623,6 +776,148 @@ func responseTextAndCitations(response openAIResponsesResponse) (string, []assis
 	return text, citations
 }
 
+var assistantGeminiAPIURL = "https://generativelanguage.googleapis.com/v1beta/models"
+
+func geminiContents(messages []assistantMessage, attachments []preparedAssistantAttachment) []map[string]any {
+	contents := make([]map[string]any, 0, len(messages))
+	for i, message := range messages {
+		role := "user"
+		if message.Role == "assistant" {
+			role = "model"
+		}
+		parts := []map[string]any{{"text": message.Content}}
+		if i == len(messages)-1 && role == "user" {
+			for _, attachment := range attachments {
+				parts = append(parts, map[string]any{"inlineData": map[string]string{
+					"mimeType": attachment.MIMEType,
+					"data":     base64.StdEncoding.EncodeToString(attachment.Data),
+				}})
+			}
+		}
+		contents = append(contents, map[string]any{"role": role, "parts": parts})
+	}
+	return contents
+}
+
+func sanitizeGeminiSchema(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		clean := make(map[string]any, len(typed))
+		for key, item := range typed {
+			if key == "strict" || key == "additionalProperties" {
+				continue
+			}
+			clean[key] = sanitizeGeminiSchema(item)
+		}
+		if types, ok := clean["type"].([]string); ok {
+			clean["type"] = types[0]
+			for _, item := range types {
+				if item == "null" {
+					clean["nullable"] = true
+					break
+				}
+			}
+		}
+		return clean
+	case []any:
+		clean := make([]any, len(typed))
+		for i, item := range typed {
+			clean[i] = sanitizeGeminiSchema(item)
+		}
+		return clean
+	default:
+		return typed
+	}
+}
+
+func geminiTools(role string) []map[string]any {
+	declarations := make([]map[string]any, 0)
+	for _, tool := range assistantTools(role) {
+		function, ok := tool["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		declaration := map[string]any{
+			"name":        function["name"],
+			"description": function["description"],
+			"parameters":  sanitizeGeminiSchema(function["parameters"]),
+		}
+		declarations = append(declarations, declaration)
+	}
+	return declarations
+}
+
+func geminiCitations(response geminiResponse) []assistantCitation {
+	citations := []assistantCitation{}
+	seen := map[string]bool{}
+	for _, candidate := range response.Candidates {
+		for _, chunk := range candidate.GroundingMetadata.GroundingChunks {
+			uri := strings.TrimSpace(chunk.Web.URI)
+			if uri == "" || !strings.HasPrefix(uri, "https://") || seen[uri] {
+				continue
+			}
+			seen[uri] = true
+			citations = append(citations, assistantCitation{
+				Title: strings.TrimSpace(chunk.Web.Title),
+				URL:   uri,
+			})
+		}
+	}
+	return citations
+}
+
+func requestGemini(ctx context.Context, apiKey string, contents []map[string]any, systemPrompt string, declarations []map[string]any, webSearch bool) (geminiResponse, error) {
+	var result geminiResponse
+	model := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
+	if model == "" {
+		model = "gemini-3.5-flash-lite"
+	}
+	body := map[string]any{
+		"systemInstruction": map[string]any{"parts": []map[string]string{{"text": systemPrompt}}},
+		"contents":          contents,
+		"generationConfig":  map[string]any{"maxOutputTokens": 1200},
+	}
+	tools := make([]map[string]any, 0, 2)
+	if len(declarations) > 0 {
+		tools = append(tools, map[string]any{"functionDeclarations": declarations})
+	}
+	if webSearch {
+		tools = append(tools, map[string]any{"googleSearch": map[string]any{}})
+	}
+	if len(tools) > 0 {
+		body["tools"] = tools
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return result, fmt.Errorf("encode Gemini request: %w", err)
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	url := fmt.Sprintf("%s/%s:generateContent", strings.TrimRight(assistantGeminiAPIURL, "/"), model)
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, url, bytes.NewReader(encoded))
+	if err != nil {
+		return result, fmt.Errorf("create Gemini request: %w", err)
+	}
+	request.Header.Set("x-goog-api-key", apiKey)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return result, fmt.Errorf("call Gemini API: %w", err)
+	}
+	defer response.Body.Close()
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 4*1024*1024))
+	if err != nil {
+		return result, fmt.Errorf("read Gemini result: %w", err)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return result, fmt.Errorf("Gemini API returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseBody)))
+	}
+	if err := json.Unmarshal(responseBody, &result); err != nil {
+		return result, fmt.Errorf("decode Gemini result: %w", err)
+	}
+	return result, nil
+}
+
 func allowAssistantRequest(userID int64) bool {
 	assistantRateLimit.Lock()
 	defer assistantRateLimit.Unlock()
@@ -735,7 +1030,7 @@ func assistantTools(role string) []map[string]any {
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"days": map[string]any{"type": "integer", "enum": []int{7, 30}},
+						"days": map[string]any{"type": "integer", "minimum": 7, "maximum": 30, "description": "Use 7 or 30 days."},
 					},
 					"required":             []string{"days"},
 					"additionalProperties": false,

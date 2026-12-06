@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
-	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -91,45 +90,34 @@ func TestAssistantResponsesInputIncludesFiles(t *testing.T) {
 	}
 }
 
-func TestRequestOpenAITranscription(t *testing.T) {
+func TestRequestGeminiTranscription(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("transcription method = %s, want POST", r.Method)
 		}
-		if r.Header.Get("Authorization") != "Bearer test-key" {
-			t.Errorf("transcription authorization = %q", r.Header.Get("Authorization"))
+		if r.Header.Get("x-goog-api-key") != "test-key" {
+			t.Errorf("transcription API key header = %q", r.Header.Get("x-goog-api-key"))
 		}
-		if err := r.ParseMultipartForm(1 << 20); err != nil {
-			t.Errorf("parse transcription form: %v", err)
-			http.Error(w, "bad multipart form", http.StatusBadRequest)
-			return
+		var request struct {
+			Contents []struct {
+				Parts []map[string]any `json:"parts"`
+			} `json:"contents"`
 		}
-		if model := r.FormValue("model"); model != "gpt-transcribe" {
-			t.Errorf("transcription model = %q, want gpt-transcribe", model)
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode transcription request: %v", err)
 		}
-		file, header, err := r.FormFile("file")
-		if err != nil {
-			t.Errorf("transcription file missing: %v", err)
-			http.Error(w, "missing file", http.StatusBadRequest)
-			return
+		if len(request.Contents) != 1 || len(request.Contents[0].Parts) != 2 {
+			t.Errorf("unexpected transcription request contents: %+v", request.Contents)
 		}
-		defer file.Close()
-		if header.Filename != "voice.webm" {
-			t.Errorf("transcription filename = %q, want voice.webm", header.Filename)
-		}
-		data, err := io.ReadAll(file)
-		if err != nil || string(data) != "audio bytes" {
-			t.Errorf("transcription file data = %q, error = %v", data, err)
-		}
-		_, _ = w.Write([]byte(`{"text":"hello ShopManager"}`))
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"hello ShopManager"}]}}]}`))
 	}))
 	defer server.Close()
 
-	originalURL := assistantTranscriptionAPIURL
-	assistantTranscriptionAPIURL = server.URL
-	t.Cleanup(func() { assistantTranscriptionAPIURL = originalURL })
+	originalURL := assistantGeminiAPIURL
+	assistantGeminiAPIURL = server.URL
+	t.Cleanup(func() { assistantGeminiAPIURL = originalURL })
 
-	transcription, err := requestOpenAITranscription(
+	transcription, err := requestGeminiTranscription(
 		t.Context(), "test-key", "voice.webm", []byte("audio bytes"),
 	)
 	if err != nil {
@@ -141,7 +129,7 @@ func TestRequestOpenAITranscription(t *testing.T) {
 }
 
 func TestAssistantTranscribeRejectsUnsupportedAudio(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("GEMINI_API_KEY", "test-key")
 	var body strings.Builder
 	writer := multipart.NewWriter(&body)
 	part, err := writer.CreateFormFile("audio", "script.exe")
@@ -162,41 +150,33 @@ func TestAssistantTranscribeRejectsUnsupportedAudio(t *testing.T) {
 	}
 }
 
-func TestRequestOpenAISpeech(t *testing.T) {
+func TestRequestGeminiSpeech(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Errorf("speech method = %s, want POST", r.Method)
 		}
-		if r.Header.Get("Authorization") != "Bearer test-key" {
-			t.Errorf("speech authorization = %q", r.Header.Get("Authorization"))
+		if r.Header.Get("x-goog-api-key") != "test-key" {
+			t.Errorf("speech API key header = %q", r.Header.Get("x-goog-api-key"))
 		}
 		var request struct {
-			Model          string `json:"model"`
-			Voice          string `json:"voice"`
-			Input          string `json:"input"`
-			Instructions   string `json:"instructions"`
-			ResponseFormat string `json:"response_format"`
+			GenerationConfig map[string]any `json:"generationConfig"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Errorf("decode speech request: %v", err)
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
 		}
-		if request.Model != "gpt-4o-mini-tts" || request.Voice != "cedar" ||
-			request.Input != "Hello there" || request.ResponseFormat != "mp3" ||
-			request.Instructions == "" {
-			t.Errorf("unexpected speech request: %+v", request)
+		if _, ok := request.GenerationConfig["speechConfig"]; !ok {
+			t.Errorf("missing Gemini speech config: %+v", request.GenerationConfig)
 		}
-		_, _ = w.Write([]byte("mp3 audio"))
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"bXAzIGF1ZGlv"}}]}}]}`))
 	}))
 	defer server.Close()
 
-	originalURL := assistantSpeechAPIURL
-	assistantSpeechAPIURL = server.URL
-	t.Cleanup(func() { assistantSpeechAPIURL = originalURL })
-	t.Setenv("OPENAI_TTS_MODEL", "")
+	originalURL := assistantGeminiAPIURL
+	assistantGeminiAPIURL = server.URL
+	t.Cleanup(func() { assistantGeminiAPIURL = originalURL })
+	t.Setenv("GEMINI_TTS_MODEL", "")
 
-	audio, err := requestOpenAISpeech(t.Context(), "test-key", "Hello there", "cedar")
+	audio, err := requestGeminiSpeech(t.Context(), "test-key", "Hello there", "cedar")
 	if err != nil {
 		t.Fatal(err)
 	}
