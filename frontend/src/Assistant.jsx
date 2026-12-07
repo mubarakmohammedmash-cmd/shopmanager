@@ -3,21 +3,6 @@ import { api, naira } from './api.js'
 
 const MAX_FILE_SIZE = 4 * 1024 * 1024
 const MAX_FILES = 3
-const SPEECH_VOICES = [
-  ['marin', 'Marin — polished and natural'],
-  ['cedar', 'Cedar — clear and confident'],
-  ['coral', 'Coral — warm and bright'],
-  ['sage', 'Sage — calm and measured'],
-  ['nova', 'Nova — lively and clear'],
-  ['alloy', 'Alloy — balanced'],
-  ['ash', 'Ash — smooth'],
-  ['ballad', 'Ballad — expressive'],
-  ['echo', 'Echo — steady'],
-  ['fable', 'Fable — storytelling'],
-  ['onyx', 'Onyx — deep'],
-  ['shimmer', 'Shimmer — bright'],
-  ['verse', 'Verse — expressive'],
-]
 const ALLOWED_FILE_TYPES = new Set([
   'png', 'jpg', 'jpeg', 'webp', 'gif', 'pdf', 'txt', 'md', 'csv', 'json',
   'html', 'xml', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'rtf', 'odt',
@@ -38,7 +23,8 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   const [listening, setListening] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
   const [voiceConversation, setVoiceConversation] = useState(false)
-  const [speechVoice, setSpeechVoice] = useState(() => localStorage.getItem('assistant-speech-voice') || 'marin')
+  const [speechVoices, setSpeechVoices] = useState([])
+  const [speechVoice, setSpeechVoice] = useState(() => localStorage.getItem('assistant-device-speech-voice') || '')
   const [draft, setDraft] = useState(null)
   const [savingDraft, setSavingDraft] = useState(false)
   const [aiStatus, setAiStatus] = useState(null)
@@ -50,6 +36,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   const voiceMonitorRef = useRef(null)
   const audioChunksRef = useRef([])
   const voiceConversationRef = useRef(false)
+  const voiceSessionRef = useRef(0)
   const startVoiceInputRef = useRef(null)
   const submitMessageRef = useRef(null)
   const webSearchRef = useRef(webSearch)
@@ -60,6 +47,25 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   const fileInputRef = useRef(null)
 
   useEffect(() => {
+    if (!window.speechSynthesis) return
+    const updateVoices = () => {
+      const voices = window.speechSynthesis.getVoices()
+      setSpeechVoices(voices)
+      setSpeechVoice((current) => {
+        if (voices.some((voice) => voice.voiceURI === current)) return current
+        return voices.find((voice) => voice.default)?.voiceURI || voices[0]?.voiceURI || ''
+      })
+    }
+    updateVoices()
+    window.speechSynthesis.addEventListener('voiceschanged', updateVoices)
+    return () => window.speechSynthesis.removeEventListener('voiceschanged', updateVoices)
+  }, [])
+
+  useEffect(() => {
+    localStorage.setItem('assistant-device-speech-voice', speechVoice)
+  }, [speechVoice])
+
+  useEffect(() => {
     conversationRef.current?.scrollTo({
       top: conversationRef.current.scrollHeight,
       behavior: 'smooth',
@@ -67,7 +73,9 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   }, [messages, draft, busy])
 
   useEffect(() => () => {
+    voiceSessionRef.current += 1
     voiceConversationRef.current = false
+    window.speechSynthesis?.cancel()
     stopSpeechAudio()
     window.clearInterval(voiceMonitorRef.current)
     audioContextRef.current?.close()
@@ -111,6 +119,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   async function submitMessage(rawText, files = attachments, searchWeb = webSearch, readReply = false) {
     const text = rawText.trim() || (files.length > 0 ? 'Please review the attached file(s).' : '')
     if (!text || busy) return false
+    const voiceSession = voiceSessionRef.current
 
     const attachmentNames = files.map((file) => file.name)
     const outgoing = [...messages, {
@@ -151,52 +160,8 @@ export default function Assistant({ isAdmin, setTab, reload }) {
           chart: result.action?.chart || null,
         },
       ])
-      if (readReply && voiceConversationRef.current) {
-        api('/assistant/speech', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: reply, voice: speechVoiceRef.current }),
-          responseType: 'blob',
-        }).then((audioBlob) => {
-          if (!voiceConversationRef.current) return
-          const audioURL = URL.createObjectURL(audioBlob)
-          speechAudioURLRef.current = audioURL
-          const audio = new Audio(audioURL)
-          speechAudioRef.current = audio
-          const releaseAudio = () => {
-            URL.revokeObjectURL(audioURL)
-            if (speechAudioURLRef.current === audioURL) {
-              speechAudioURLRef.current = null
-              speechAudioRef.current = null
-            }
-          }
-          audio.addEventListener('ended', () => {
-            releaseAudio()
-            if (voiceConversationRef.current) startVoiceInputRef.current?.()
-          }, { once: true })
-          audio.addEventListener('error', () => {
-            releaseAudio()
-            setMessages((current) => [
-              ...current,
-              { role: 'assistant', content: 'Could not play the generated voice reply. Check your device audio settings.' },
-            ])
-            if (voiceConversationRef.current) startVoiceInputRef.current?.()
-          }, { once: true })
-          audio.play().catch((error) => {
-            releaseAudio()
-            setMessages((current) => [
-              ...current,
-              { role: 'assistant', content: `Could not play the generated voice reply: ${error.message}` },
-            ])
-            if (voiceConversationRef.current) startVoiceInputRef.current?.()
-          })
-        }).catch((error) => {
-          setMessages((current) => [
-            ...current,
-            { role: 'assistant', content: `Could not generate the professional voice reply: ${error.message}` },
-          ])
-          if (voiceConversationRef.current) startVoiceInputRef.current?.()
-        })
+      if (readReply && voiceConversationRef.current && voiceSessionRef.current === voiceSession) {
+        speakReply(reply, voiceSession)
       }
       return true
     } catch (error) {
@@ -270,10 +235,91 @@ export default function Assistant({ isAdmin, setTab, reload }) {
     }
   }
 
+  function continueVoiceSession(session) {
+    if (voiceSessionRef.current === session && voiceConversationRef.current) {
+      startVoiceInputRef.current?.()
+    }
+  }
+
+  function playGeneratedSpeech(text, session) {
+    api('/assistant/speech', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, voice: 'marin' }),
+      responseType: 'blob',
+    }).then((audioBlob) => {
+      if (voiceSessionRef.current !== session || !voiceConversationRef.current) return
+      const audioURL = URL.createObjectURL(audioBlob)
+      speechAudioURLRef.current = audioURL
+      const audio = new Audio(audioURL)
+      speechAudioRef.current = audio
+      const releaseAudio = () => {
+        URL.revokeObjectURL(audioURL)
+        if (speechAudioURLRef.current === audioURL) {
+          speechAudioURLRef.current = null
+          speechAudioRef.current = null
+        }
+      }
+      audio.addEventListener('ended', () => {
+        releaseAudio()
+        continueVoiceSession(session)
+      }, { once: true })
+      audio.addEventListener('error', () => {
+        releaseAudio()
+        if (voiceSessionRef.current !== session || !voiceConversationRef.current) return
+        setMessages((current) => [...current, {
+          role: 'assistant',
+          content: 'Could not play the generated voice reply. Check your device audio settings.',
+        }])
+        continueVoiceSession(session)
+      }, { once: true })
+      audio.play().catch((error) => {
+        releaseAudio()
+        if (voiceSessionRef.current !== session || !voiceConversationRef.current) return
+        setMessages((current) => [...current, {
+          role: 'assistant',
+          content: `Could not play the generated voice reply: ${error.message}`,
+        }])
+        continueVoiceSession(session)
+      })
+    }).catch((error) => {
+      if (voiceSessionRef.current !== session || !voiceConversationRef.current) return
+      setMessages((current) => [...current, {
+        role: 'assistant',
+        content: `Could not generate the voice reply: ${error.message}`,
+      }])
+      continueVoiceSession(session)
+    })
+  }
+
+  function speakReply(text, session) {
+    if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) {
+      playGeneratedSpeech(text, session)
+      return
+    }
+    const utterance = new window.SpeechSynthesisUtterance(text)
+    const voice = window.speechSynthesis.getVoices()
+      .find((candidate) => candidate.voiceURI === speechVoiceRef.current)
+    if (voice) utterance.voice = voice
+    utterance.onend = () => continueVoiceSession(session)
+    utterance.onerror = (event) => {
+      if (event.error === 'canceled' || voiceSessionRef.current !== session) return
+      playGeneratedSpeech(text, session)
+    }
+    try {
+      window.speechSynthesis.cancel()
+      window.speechSynthesis.speak(utterance)
+    } catch {
+      playGeneratedSpeech(text, session)
+    }
+  }
+
   function toggleVoiceConversation() {
     if (voiceConversationRef.current) {
+      voiceSessionRef.current += 1
       voiceConversationRef.current = false
       setVoiceConversation(false)
+      window.speechSynthesis?.cancel()
       stopSpeechAudio()
       stopVoiceMonitor()
       if (recorderRef.current) {
@@ -287,6 +333,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
       setListening(false)
       return
     }
+    voiceSessionRef.current += 1
     voiceConversationRef.current = true
     setVoiceConversation(true)
     startVoiceInputRef.current?.()
@@ -360,6 +407,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
         ])
       }
       recorder.onstop = async () => {
+        const voiceSession = voiceSessionRef.current
         stopVoiceMonitor()
         stream.getTracks().forEach((track) => track.stop())
         audioStreamRef.current = null
@@ -385,7 +433,9 @@ export default function Assistant({ isAdmin, setTab, reload }) {
           if (!voiceConversationRef.current) return
           setTranscribing(false)
           const submitted = await submitMessageRef.current?.(transcript, attachments, webSearchRef.current, true)
-          if (!submitted && voiceConversationRef.current) startVoiceInputRef.current?.()
+          if (!submitted && voiceSessionRef.current === voiceSession && voiceConversationRef.current) {
+            startVoiceInputRef.current?.()
+          }
         } catch (error) {
           setMessages((current) => [
             ...current,
@@ -556,7 +606,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
               {aiStatus?.configured
                 ? 'Gemini is connected. Voice recordings, messages, files, and web searches are processed by Google Gemini.'
                 : 'Gemini is not connected. Set GEMINI_API_KEY on the backend to enable the AI assistant.'}
-              {' '}Voice replies are AI-generated.
+              {' '}Voice replies use your device voice when supported; Gemini speech is used otherwise.
             </p>
             {attachments.length > 0 && (
               <div className="assistant-selected-files">
@@ -587,19 +637,23 @@ export default function Assistant({ isAdmin, setTab, reload }) {
             />
             <div>
               <label className="assistant-voice-picker">
-                <span>AI voice</span>
+                <span>Device voice</span>
                 <select
-                  aria-label="Choose AI voice"
+                  aria-label="Choose device voice"
                   value={speechVoice}
                   onChange={(event) => {
                     setSpeechVoice(event.target.value)
-                    localStorage.setItem('assistant-speech-voice', event.target.value)
+                    localStorage.setItem('assistant-device-speech-voice', event.target.value)
                   }}
                   disabled={busy || transcribing}
                 >
-                  {SPEECH_VOICES.map(([value, label]) => (
-                    <option key={value} value={value}>{label}</option>
-                  ))}
+                  {speechVoices.length > 0
+                    ? speechVoices.map((voice) => (
+                      <option key={voice.voiceURI} value={voice.voiceURI}>
+                        {voice.name} ({voice.lang})
+                      </option>
+                    ))
+                    : <option value="">Default device voice</option>}
                 </select>
               </label>
               <input
