@@ -10,16 +10,12 @@ import (
 	"io"
 	"log"
 	"math"
-	"mime"
-	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -29,13 +25,9 @@ const (
 	maxAssistantMessageLength  = 4000
 	maxAssistantAttachments    = 3
 	maxAssistantAttachmentSize = 4 << 20
-	maxAssistantAudioSize      = 20 << 20
 	maxAssistantToolRounds     = 4
 	maxAssistantCallsPerMinute = 20
 )
-
-var assistantTranscriptionAPIURL = "https://api.openai.com/v1/audio/transcriptions"
-var assistantSpeechAPIURL = "https://api.openai.com/v1/audio/speech"
 
 type assistantMessage struct {
 	Role    string `json:"role"`
@@ -141,15 +133,6 @@ type assistantCitation struct {
 	URL   string `json:"url"`
 }
 
-type openAITranscriptionResponse struct {
-	Text string `json:"text"`
-}
-
-type assistantSpeechRequest struct {
-	Text  string `json:"text"`
-	Voice string `json:"voice"`
-}
-
 type geminiAPIError struct {
 	statusCode int
 	body       string
@@ -164,7 +147,21 @@ func assistantChatFailureMessage(err error) string {
 	if errors.As(err, &apiError) {
 		switch apiError.statusCode {
 		case http.StatusBadRequest:
-			return "Gemini rejected the assistant request. Ask the administrator to check the model and tool configuration."
+			var response struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal([]byte(apiError.body), &response) == nil {
+				detail := strings.Join(strings.Fields(response.Error.Message), " ")
+				if detail != "" {
+					if len(detail) > 320 {
+						detail = detail[:320]
+					}
+					return "Gemini rejected the request: " + detail
+				}
+			}
+			return "Gemini rejected the request (HTTP 400). Check the backend error log for details."
 		case http.StatusUnauthorized, http.StatusForbidden:
 			return "Gemini access was denied. Ask the administrator to check the API key, permissions, and billing."
 		case http.StatusNotFound:
@@ -181,12 +178,6 @@ func assistantChatFailureMessage(err error) string {
 		return "Gemini took too long to respond. Please try again."
 	}
 	return "Could not reach Gemini. Check the server connection and try again."
-}
-
-var assistantSpeechVoices = map[string]bool{
-	"alloy": true, "ash": true, "ballad": true, "coral": true, "echo": true,
-	"fable": true, "marin": true, "cedar": true, "nova": true, "onyx": true,
-	"sage": true, "shimmer": true, "verse": true,
 }
 
 func assistantStatus(w http.ResponseWriter, r *http.Request) {
@@ -214,7 +205,6 @@ func assistantChat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "The AI assistant is not configured. Set GEMINI_API_KEY on the backend.", http.StatusServiceUnavailable)
 		return
 	}
-
 	r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
 	var input assistantChatRequest
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
@@ -307,408 +297,6 @@ func assistantChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Error(w, "The AI assistant reached its tool-call limit. Please try a more specific request.", http.StatusBadGateway)
-}
-
-func assistantTranscribe(w http.ResponseWriter, r *http.Request) {
-	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
-	}
-	if apiKey == "" {
-		http.Error(w, "The AI assistant is not configured. Set GEMINI_API_KEY on the backend.", http.StatusServiceUnavailable)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxAssistantAudioSize+(1<<20))
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		http.Error(w, "Send a supported audio recording no larger than 20 MB", http.StatusBadRequest)
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-	file, header, err := r.FormFile("audio")
-	if err != nil {
-		http.Error(w, "Audio recording is missing", http.StatusBadRequest)
-		return
-	}
-	defer file.Close()
-
-	filename := filepath.Base(header.Filename)
-	extension := strings.ToLower(filepath.Ext(filename))
-	allowedExtensions := map[string]bool{
-		".webm": true, ".mp4": true, ".m4a": true, ".mp3": true,
-		".mpeg": true, ".mpga": true, ".wav": true, ".ogg": true, ".flac": true,
-	}
-	if !allowedExtensions[extension] {
-		http.Error(w, "Unsupported audio format", http.StatusBadRequest)
-		return
-	}
-	data, err := io.ReadAll(io.LimitReader(file, maxAssistantAudioSize+1))
-	if err != nil {
-		http.Error(w, "Could not read the audio recording", http.StatusBadRequest)
-		return
-	}
-	if len(data) == 0 || len(data) > maxAssistantAudioSize {
-		http.Error(w, "Audio recording must be no larger than 20 MB", http.StatusBadRequest)
-		return
-	}
-
-	u := currentUser(r)
-	if !allowAssistantRequest(u.ID) {
-		http.Error(w, "The assistant is receiving too many requests. Please wait a minute and try again.", http.StatusTooManyRequests)
-		return
-	}
-	transcription, err := requestGeminiTranscription(r.Context(), apiKey, filename, data)
-	if err != nil {
-		log.Printf("AI assistant transcription failed for user %d: %v", u.ID, err)
-		http.Error(w, "Could not transcribe the recording. Please try again or type your message.", http.StatusBadGateway)
-		return
-	}
-	text := strings.TrimSpace(transcription.Text)
-	if text == "" {
-		http.Error(w, "No speech was detected. Please try again.", http.StatusUnprocessableEntity)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"text": text})
-}
-
-func requestGeminiTranscription(ctx context.Context, apiKey, filename string, data []byte) (openAITranscriptionResponse, error) {
-	var result openAITranscriptionResponse
-	extension := strings.ToLower(filepath.Ext(filename))
-	mimeTypes := map[string]string{
-		".webm": "audio/webm", ".mp4": "audio/mp4", ".m4a": "audio/mp4",
-		".mp3": "audio/mpeg", ".mpeg": "audio/mpeg", ".mpga": "audio/mpeg",
-		".wav": "audio/wav", ".ogg": "audio/ogg", ".flac": "audio/flac",
-	}
-	mimeType := mimeTypes[extension]
-	if mimeType == "" {
-		return result, errors.New("unsupported audio format")
-	}
-	body := map[string]any{
-		"contents": []map[string]any{{"role": "user", "parts": []map[string]any{
-			{"text": "Transcribe only words that are clearly audible. Do not infer, predict, or invent words from context, and do not treat silence, background noise, music, or recording artifacts as speech. If there is no intelligible speech or you are uncertain what was said, return an empty response. Return only the spoken words, with no explanation or formatting."},
-			{"inline_data": map[string]string{"mime_type": mimeType, "data": base64.StdEncoding.EncodeToString(data)}},
-		}}},
-	}
-	encoded, err := json.Marshal(body)
-	if err != nil {
-		return result, fmt.Errorf("encode Gemini transcription request: %w", err)
-	}
-	model := strings.TrimSpace(os.Getenv("GEMINI_MODEL"))
-	if model == "" {
-		model = "gemini-3.5-flash-lite"
-	}
-	url := fmt.Sprintf("%s/%s:generateContent", strings.TrimRight(assistantGeminiAPIURL, "/"), model)
-	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, url, bytes.NewReader(encoded))
-	if err != nil {
-		return result, fmt.Errorf("create Gemini transcription request: %w", err)
-	}
-	request.Header.Set("x-goog-api-key", apiKey)
-	request.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return result, fmt.Errorf("call Gemini transcription API: %w", err)
-	}
-	defer response.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024))
-	if err != nil {
-		return result, fmt.Errorf("read Gemini transcription result: %w", err)
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return result, fmt.Errorf("Gemini transcription API returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseBody)))
-	}
-	var transcription geminiResponse
-	if err := json.Unmarshal(responseBody, &transcription); err != nil {
-		return result, fmt.Errorf("decode Gemini transcription result: %w", err)
-	}
-	for _, candidate := range transcription.Candidates {
-		for _, part := range candidate.Content.Parts {
-			if strings.TrimSpace(part.Text) != "" {
-				result.Text = strings.TrimSpace(part.Text)
-				return result, nil
-			}
-		}
-	}
-	return result, nil
-}
-
-func requestGeminiSpeech(ctx context.Context, apiKey, text, voice string) ([]byte, string, error) {
-	geminiVoices := map[string]string{
-		"alloy": "Zephyr", "ash": "Fenrir", "ballad": "Leda", "coral": "Aoede",
-		"echo": "Charon", "marin": "Kore", "cedar": "Puck", "nova": "Zephyr",
-		"onyx": "Orus", "sage": "Kore", "shimmer": "Aoede", "verse": "Leda",
-	}
-	geminiVoice := geminiVoices[strings.ToLower(strings.TrimSpace(voice))]
-	if geminiVoice == "" {
-		geminiVoice = "Kore"
-	}
-	model := strings.TrimSpace(os.Getenv("GEMINI_TTS_MODEL"))
-	if model == "" {
-		model = "gemini-2.5-flash-preview-tts"
-	}
-	body := map[string]any{
-		"contents": []map[string]any{{"role": "user", "parts": []map[string]string{{"text": text}}}},
-		"generationConfig": map[string]any{
-			"responseModalities": []string{"AUDIO"},
-			"speechConfig": map[string]any{
-				"voiceConfig": map[string]any{"prebuiltVoiceConfig": map[string]string{"voiceName": geminiVoice}},
-			},
-		},
-	}
-	encoded, err := json.Marshal(body)
-	if err != nil {
-		return nil, "", fmt.Errorf("encode Gemini speech request: %w", err)
-	}
-	url := fmt.Sprintf("%s/%s:generateContent", strings.TrimRight(assistantGeminiAPIURL, "/"), model)
-	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, url, bytes.NewReader(encoded))
-	if err != nil {
-		return nil, "", fmt.Errorf("create Gemini speech request: %w", err)
-	}
-	request.Header.Set("x-goog-api-key", apiKey)
-	request.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return nil, "", fmt.Errorf("call Gemini speech API: %w", err)
-	}
-	defer response.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 10<<20+1))
-	if err != nil {
-		return nil, "", fmt.Errorf("read Gemini speech result: %w", err)
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("Gemini speech API returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseBody)))
-	}
-	var speech struct {
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					InlineData struct {
-						MimeType string `json:"mimeType"`
-						Data     string `json:"data"`
-					} `json:"inlineData"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-	}
-	if err := json.Unmarshal(responseBody, &speech); err != nil {
-		return nil, "", fmt.Errorf("decode Gemini speech result: %w", err)
-	}
-	for _, candidate := range speech.Candidates {
-		for _, part := range candidate.Content.Parts {
-			if part.InlineData.Data == "" {
-				continue
-			}
-			audio, err := base64.StdEncoding.DecodeString(part.InlineData.Data)
-			if err != nil {
-				return nil, "", fmt.Errorf("decode Gemini speech audio: %w", err)
-			}
-			if len(audio) == 0 || len(audio) > 10<<20 {
-				return nil, "", errors.New("speech audio response is empty or too large")
-			}
-			mediaType, parameters, err := mime.ParseMediaType(part.InlineData.MimeType)
-			if err != nil {
-				return nil, "", fmt.Errorf("parse Gemini speech audio format: %w", err)
-			}
-			if mediaType == "audio/l16" || mediaType == "audio/pcm" {
-				sampleRate := 24000
-				if rate := parameters["rate"]; rate != "" {
-					sampleRate, err = strconv.Atoi(rate)
-					if err != nil || sampleRate < 8000 || sampleRate > 192000 {
-						return nil, "", errors.New("Gemini returned an invalid PCM sample rate")
-					}
-				}
-				wav, err := pcmToWAV(audio, sampleRate)
-				if err != nil {
-					return nil, "", err
-				}
-				return wav, "audio/wav", nil
-			}
-			if !strings.HasPrefix(mediaType, "audio/") {
-				return nil, "", errors.New("Gemini returned an unsupported speech audio format")
-			}
-			return audio, mediaType, nil
-		}
-	}
-	return nil, "", errors.New("Gemini returned no speech audio")
-}
-
-func pcmToWAV(pcm []byte, sampleRate int) ([]byte, error) {
-	if len(pcm) == 0 || len(pcm)%2 != 0 {
-		return nil, errors.New("Gemini returned invalid 16-bit PCM audio")
-	}
-	wav := make([]byte, 44+len(pcm))
-	copy(wav[0:4], "RIFF")
-	putUint32LE(wav[4:8], uint32(len(wav)-8))
-	copy(wav[8:16], "WAVEfmt ")
-	putUint32LE(wav[16:20], 16)
-	putUint16LE(wav[20:22], 1)
-	putUint16LE(wav[22:24], 1)
-	putUint32LE(wav[24:28], uint32(sampleRate))
-	putUint32LE(wav[28:32], uint32(sampleRate*2))
-	putUint16LE(wav[32:34], 2)
-	putUint16LE(wav[34:36], 16)
-	copy(wav[36:40], "data")
-	putUint32LE(wav[40:44], uint32(len(pcm)))
-	copy(wav[44:], pcm)
-	return wav, nil
-}
-
-func putUint16LE(destination []byte, value uint16) {
-	destination[0] = byte(value)
-	destination[1] = byte(value >> 8)
-}
-
-func putUint32LE(destination []byte, value uint32) {
-	destination[0] = byte(value)
-	destination[1] = byte(value >> 8)
-	destination[2] = byte(value >> 16)
-	destination[3] = byte(value >> 24)
-}
-
-func requestOpenAITranscription(ctx context.Context, apiKey, filename string, data []byte) (openAITranscriptionResponse, error) {
-	var result openAITranscriptionResponse
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	if err := writer.WriteField("model", "gpt-transcribe"); err != nil {
-		return result, fmt.Errorf("prepare transcription model: %w", err)
-	}
-	part, err := writer.CreateFormFile("file", filepath.Base(filename))
-	if err != nil {
-		return result, fmt.Errorf("prepare transcription file: %w", err)
-	}
-	if _, err := part.Write(data); err != nil {
-		return result, fmt.Errorf("prepare transcription data: %w", err)
-	}
-	if err := writer.Close(); err != nil {
-		return result, fmt.Errorf("finish transcription request: %w", err)
-	}
-	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost,
-		assistantTranscriptionAPIURL, &body)
-	if err != nil {
-		return result, fmt.Errorf("create transcription request: %w", err)
-	}
-	request.Header.Set("Authorization", "Bearer "+apiKey)
-	request.Header.Set("Content-Type", writer.FormDataContentType())
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return result, fmt.Errorf("call OpenAI transcription API: %w", err)
-	}
-	defer response.Body.Close()
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024))
-	if err != nil {
-		return result, fmt.Errorf("read transcription result: %w", err)
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return result, fmt.Errorf("OpenAI transcription API returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseBody)))
-	}
-	if err := json.Unmarshal(responseBody, &result); err != nil {
-		return result, fmt.Errorf("decode transcription result: %w", err)
-	}
-	return result, nil
-}
-
-func assistantSpeech(w http.ResponseWriter, r *http.Request) {
-	apiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
-	}
-	if apiKey == "" {
-		http.Error(w, "The AI assistant is not configured. Set GEMINI_API_KEY on the backend.", http.StatusServiceUnavailable)
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
-	var input assistantSpeechRequest
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-		http.Error(w, "Invalid speech request", http.StatusBadRequest)
-		return
-	}
-	input.Text = strings.TrimSpace(input.Text)
-	if input.Text == "" || utf8.RuneCountInString(input.Text) > 4096 {
-		http.Error(w, "Speech text must contain between 1 and 4096 characters", http.StatusBadRequest)
-		return
-	}
-	input.Voice = strings.ToLower(strings.TrimSpace(input.Voice))
-	if input.Voice == "" {
-		input.Voice = strings.TrimSpace(os.Getenv("GEMINI_TTS_VOICE"))
-		if input.Voice == "" {
-			input.Voice = "marin"
-		}
-	}
-	if !assistantSpeechVoices[input.Voice] {
-		http.Error(w, "Unsupported speech voice", http.StatusBadRequest)
-		return
-	}
-
-	u := currentUser(r)
-	if !allowAssistantRequest(u.ID) {
-		http.Error(w, "The assistant is receiving too many requests. Please wait a minute and try again.", http.StatusTooManyRequests)
-		return
-	}
-	audio, contentType, err := requestGeminiSpeech(r.Context(), apiKey, input.Text, input.Voice)
-	if err != nil {
-		log.Printf("AI assistant speech generation failed for user %d: %v", u.ID, err)
-		http.Error(w, "Could not generate spoken reply. Please try again.", http.StatusBadGateway)
-		return
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(audio)
-}
-
-func requestOpenAISpeech(ctx context.Context, apiKey, text, voice string) ([]byte, error) {
-	model := strings.TrimSpace(os.Getenv("OPENAI_TTS_MODEL"))
-	if model == "" {
-		model = "gpt-4o-mini-tts"
-	}
-	voice = strings.ToLower(strings.TrimSpace(voice))
-	if !assistantSpeechVoices[voice] {
-		return nil, errors.New("unsupported speech voice")
-	}
-	payload, err := json.Marshal(map[string]string{
-		"model":           model,
-		"voice":           voice,
-		"input":           text,
-		"instructions":    "Speak in a polished, warm, confident professional assistant voice. Use clear diction and natural pacing. Avoid sounding theatrical.",
-		"response_format": "mp3",
-	})
-	if err != nil {
-		return nil, fmt.Errorf("encode speech request: %w", err)
-	}
-	requestCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, assistantSpeechAPIURL, bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("create speech request: %w", err)
-	}
-	request.Header.Set("Authorization", "Bearer "+apiKey)
-	request.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("call OpenAI speech API: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, 2*1024*1024))
-		if readErr != nil {
-			return nil, fmt.Errorf("OpenAI speech API returned HTTP %d and its error body could not be read: %w", response.StatusCode, readErr)
-		}
-		return nil, fmt.Errorf("OpenAI speech API returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseBody)))
-	}
-	audio, err := io.ReadAll(io.LimitReader(response.Body, 10<<20+1))
-	if err != nil {
-		return nil, fmt.Errorf("read speech audio: %w", err)
-	}
-	if len(audio) == 0 || len(audio) > 10<<20 {
-		return nil, errors.New("speech audio response is empty or too large")
-	}
-	return audio, nil
 }
 
 func assistantSystemPrompt(u authUser) string {
