@@ -100,7 +100,9 @@ func TestRequestGeminiTranscription(t *testing.T) {
 		}
 		var request struct {
 			Contents []struct {
-				Parts []map[string]any `json:"parts"`
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
 			} `json:"contents"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -108,6 +110,11 @@ func TestRequestGeminiTranscription(t *testing.T) {
 		}
 		if len(request.Contents) != 1 || len(request.Contents[0].Parts) != 2 {
 			t.Errorf("unexpected transcription request contents: %+v", request.Contents)
+			return
+		}
+		if !strings.Contains(request.Contents[0].Parts[0].Text, "return an empty response") ||
+			!strings.Contains(request.Contents[0].Parts[0].Text, "Do not infer") {
+			t.Errorf("transcription prompt does not require abstaining from unclear speech: %q", request.Contents[0].Parts[0].Text)
 		}
 		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"hello ShopManager"}]}}]}`))
 	}))
@@ -167,7 +174,7 @@ func TestRequestGeminiSpeech(t *testing.T) {
 		if _, ok := request.GenerationConfig["speechConfig"]; !ok {
 			t.Errorf("missing Gemini speech config: %+v", request.GenerationConfig)
 		}
-		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"bXAzIGF1ZGlv"}}]}}]}`))
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/L16;codec=pcm;rate=24000","data":"AQIDBA=="}}]}}]}`))
 	}))
 	defer server.Close()
 
@@ -176,11 +183,17 @@ func TestRequestGeminiSpeech(t *testing.T) {
 	t.Cleanup(func() { assistantGeminiAPIURL = originalURL })
 	t.Setenv("GEMINI_TTS_MODEL", "")
 
-	audio, err := requestGeminiSpeech(t.Context(), "test-key", "Hello there", "cedar")
+	audio, contentType, err := requestGeminiSpeech(t.Context(), "test-key", "Hello there", "cedar")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(audio) != "mp3 audio" {
-		t.Fatalf("speech audio = %q, want mocked audio", audio)
+	if contentType != "audio/wav" {
+		t.Fatalf("speech content type = %q, want audio/wav", contentType)
+	}
+	if string(audio[:4]) != "RIFF" || string(audio[8:12]) != "WAVE" {
+		t.Fatalf("speech audio does not have a WAV header: %q", audio[:12])
+	}
+	if string(audio[44:]) != string([]byte{1, 2, 3, 4}) {
+		t.Fatalf("WAV PCM payload = %v, want [1 2 3 4]", audio[44:])
 	}
 }

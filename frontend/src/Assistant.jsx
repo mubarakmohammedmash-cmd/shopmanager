@@ -312,7 +312,14 @@ export default function Assistant({ isAdmin, setTab, reload }) {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      })
       if (!voiceConversationRef.current) {
         stream.getTracks().forEach((track) => track.stop())
         return
@@ -332,6 +339,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
       const samples = new Float32Array(analyser.fftSize)
       let heardSpeech = false
       let quietSince = 0
+      let speechCandidateMs = 0
       const startedAt = Date.now()
       recorder.ondataavailable = (event) => {
         if (event.data.size > 0) audioChunksRef.current.push(event.data)
@@ -395,12 +403,18 @@ export default function Assistant({ isAdmin, setTab, reload }) {
         let energy = 0
         for (const sample of samples) energy += sample * sample
         const volume = Math.sqrt(energy / samples.length)
-        if (volume > 0.015) {
-          heardSpeech = true
-          quietSince = 0
+        if (volume > 0.02) {
+          speechCandidateMs += 100
+          if (speechCandidateMs >= 300) {
+            heardSpeech = true
+            quietSince = 0
+          }
         } else if (heardSpeech) {
+          speechCandidateMs = 0
           if (!quietSince) quietSince = Date.now()
-          if (Date.now() - quietSince >= 1200) stopVoiceInput()
+          if (Date.now() - quietSince >= 1500) stopVoiceInput()
+        } else {
+          speechCandidateMs = 0
         }
         if (Date.now() - startedAt >= 60000) stopVoiceInput()
       }, 100)
