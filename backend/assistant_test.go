@@ -90,6 +90,20 @@ func TestAssistantResponsesInputIncludesFiles(t *testing.T) {
 	}
 }
 
+func TestGeminiContentsSkipsAssistantWelcomeBeforeFirstUser(t *testing.T) {
+	contents := geminiContents([]assistantMessage{
+		{Role: "assistant", Content: "Hi! I can help with your shop."},
+		{Role: "user", Content: "What is 2 + 2?"},
+	}, nil)
+	if len(contents) != 1 || contents[0]["role"] != "user" {
+		t.Fatalf("Gemini contents = %#v, want only the first user turn", contents)
+	}
+	parts, ok := contents[0]["parts"].([]map[string]any)
+	if !ok || len(parts) != 1 || parts[0]["text"] != "What is 2 + 2?" {
+		t.Fatalf("Gemini user turn parts = %#v, want the actual user question", contents[0]["parts"])
+	}
+}
+
 func TestAssistantChatFailureMessage(t *testing.T) {
 	tests := []struct {
 		name       string

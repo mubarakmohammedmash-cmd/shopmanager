@@ -869,10 +869,16 @@ var assistantGeminiAPIURL = "https://generativelanguage.googleapis.com/v1beta/mo
 
 func geminiContents(messages []assistantMessage, attachments []preparedAssistantAttachment) []map[string]any {
 	contents := make([]map[string]any, 0, len(messages))
+	seenUserMessage := false
 	for i, message := range messages {
 		role := "user"
 		if message.Role == "assistant" {
+			if !seenUserMessage {
+				continue
+			}
 			role = "model"
+		} else {
+			seenUserMessage = true
 		}
 		parts := []map[string]any{{"text": message.Content}}
 		if i == len(messages)-1 && role == "user" {
