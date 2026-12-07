@@ -195,7 +195,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
     } catch (error) {
       setMessages((current) => [
         ...current,
-        { role: 'assistant', content: `I couldn’t complete that request: ${error.message}` },
+        { role: 'assistant', content: error.message || 'The assistant could not reply. Please try again.' },
       ])
       return false
     } finally {

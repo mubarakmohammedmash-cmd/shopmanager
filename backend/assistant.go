@@ -150,6 +150,39 @@ type assistantSpeechRequest struct {
 	Voice string `json:"voice"`
 }
 
+type geminiAPIError struct {
+	statusCode int
+	body       string
+}
+
+func (e *geminiAPIError) Error() string {
+	return fmt.Sprintf("Gemini API returned HTTP %d: %s", e.statusCode, e.body)
+}
+
+func assistantChatFailureMessage(err error) string {
+	var apiError *geminiAPIError
+	if errors.As(err, &apiError) {
+		switch apiError.statusCode {
+		case http.StatusBadRequest:
+			return "Gemini rejected the assistant request. Ask the administrator to check the model and tool configuration."
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return "Gemini access was denied. Ask the administrator to check the API key, permissions, and billing."
+		case http.StatusNotFound:
+			return "The configured Gemini model is unavailable. Ask the administrator to check GEMINI_MODEL."
+		case http.StatusTooManyRequests:
+			return "Gemini is rate-limited or out of quota. Wait a little and try again."
+		default:
+			if apiError.statusCode >= http.StatusInternalServerError {
+				return "Gemini is temporarily unavailable. Please try again shortly."
+			}
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "Gemini took too long to respond. Please try again."
+	}
+	return "Could not reach Gemini. Check the server connection and try again."
+}
+
 var assistantSpeechVoices = map[string]bool{
 	"alloy": true, "ash": true, "ballad": true, "coral": true, "echo": true,
 	"fable": true, "marin": true, "cedar": true, "nova": true, "onyx": true,
@@ -223,7 +256,7 @@ func assistantChat(w http.ResponseWriter, r *http.Request) {
 		response, err := requestGemini(r.Context(), apiKey, contents, assistantSystemPrompt(u), geminiTools(u.Role), input.WebSearch)
 		if err != nil {
 			log.Printf("AI assistant request failed for user %d: %v", u.ID, err)
-			http.Error(w, "The AI assistant could not complete the request. Please try again.", http.StatusBadGateway)
+			http.Error(w, assistantChatFailureMessage(err), http.StatusBadGateway)
 			return
 		}
 		if len(response.Candidates) == 0 {
@@ -966,7 +999,7 @@ func requestGemini(ctx context.Context, apiKey string, contents []map[string]any
 		return result, fmt.Errorf("read Gemini result: %w", err)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return result, fmt.Errorf("Gemini API returned HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseBody)))
+		return result, &geminiAPIError{statusCode: response.StatusCode, body: strings.TrimSpace(string(responseBody))}
 	}
 	if err := json.Unmarshal(responseBody, &result); err != nil {
 		return result, fmt.Errorf("decode Gemini result: %w", err)

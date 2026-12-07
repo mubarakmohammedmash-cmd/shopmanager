@@ -90,6 +90,32 @@ func TestAssistantResponsesInputIncludesFiles(t *testing.T) {
 	}
 }
 
+func TestAssistantChatFailureMessage(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		want       string
+	}{
+		{name: "invalid request", statusCode: http.StatusBadRequest, want: "check the model and tool configuration"},
+		{name: "access denied", statusCode: http.StatusForbidden, want: "check the API key, permissions, and billing"},
+		{name: "missing model", statusCode: http.StatusNotFound, want: "check GEMINI_MODEL"},
+		{name: "quota", statusCode: http.StatusTooManyRequests, want: "out of quota"},
+		{name: "upstream outage", statusCode: http.StatusBadGateway, want: "temporarily unavailable"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := assistantChatFailureMessage(&geminiAPIError{statusCode: test.statusCode, body: "private provider detail"})
+			if !strings.Contains(got, test.want) {
+				t.Errorf("assistantChatFailureMessage() = %q, want it to contain %q", got, test.want)
+			}
+			if strings.Contains(got, "private provider detail") {
+				t.Errorf("assistantChatFailureMessage() exposed provider response: %q", got)
+			}
+		})
+	}
+}
+
 func TestRequestGeminiTranscription(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
