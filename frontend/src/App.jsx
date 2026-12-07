@@ -43,6 +43,7 @@ export default function App({ user, onLogout, onStoreNameChange }) {
   const [message, setMessage] = useState(null)
   const productRefreshError = useRef(null)
   const productRefreshInFlight = useRef(false)
+  const themePreferenceRef = useRef(localStorage.getItem('theme') !== null)
   const [theme, setTheme] = useState(
     () =>
       localStorage.getItem('theme') ||
@@ -51,8 +52,19 @@ export default function App({ user, onLogout, onStoreNameChange }) {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
-    localStorage.setItem('theme', theme)
+    if (themePreferenceRef.current) localStorage.setItem('theme', theme)
+    else localStorage.removeItem('theme')
   }, [theme])
+
+  useEffect(() => {
+    if (themePreferenceRef.current) return
+    const preference = window.matchMedia('(prefers-color-scheme: dark)')
+    const syncTheme = () => {
+      if (!themePreferenceRef.current) setTheme(preference.matches ? 'dark' : 'light')
+    }
+    preference.addEventListener('change', syncTheme)
+    return () => preference.removeEventListener('change', syncTheme)
+  }, [])
 
   const notify = useCallback((text, type = 'ok') => {
     setMessage({ text, type })
@@ -147,7 +159,10 @@ export default function App({ user, onLogout, onStoreNameChange }) {
           </div>
           <div className="account-actions">
             <span>{user.username} ({isSuperAdmin ? 'Super admin' : isAdmin ? 'Manager' : 'Sales rep'})</span>
-            <button className="theme-btn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+            <button className="theme-btn" onClick={() => {
+              themePreferenceRef.current = true
+              setTheme(theme === 'dark' ? 'light' : 'dark')
+            }}>
               {theme === 'dark' ? '☀ Light' : '🌙 Dark'}
             </button>
             <button className="theme-btn" onClick={onLogout}>Log out</button>

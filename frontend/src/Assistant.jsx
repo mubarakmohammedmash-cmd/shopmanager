@@ -3,6 +3,21 @@ import { api, naira } from './api.js'
 
 const MAX_FILE_SIZE = 4 * 1024 * 1024
 const MAX_FILES = 3
+const GEMINI_SPEECH_VOICES = [
+  ['marin', 'Marin'],
+  ['cedar', 'Cedar'],
+  ['coral', 'Coral'],
+  ['sage', 'Sage'],
+  ['nova', 'Nova'],
+  ['alloy', 'Alloy'],
+  ['ash', 'Ash'],
+  ['ballad', 'Ballad'],
+  ['echo', 'Echo'],
+  ['fable', 'Fable'],
+  ['onyx', 'Onyx'],
+  ['shimmer', 'Shimmer'],
+  ['verse', 'Verse'],
+]
 const ALLOWED_FILE_TYPES = new Set([
   'png', 'jpg', 'jpeg', 'webp', 'gif', 'pdf', 'txt', 'md', 'csv', 'json',
   'html', 'xml', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'rtf', 'odt',
@@ -23,8 +38,15 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   const [listening, setListening] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
   const [voiceConversation, setVoiceConversation] = useState(false)
+  const [deviceSpeechAvailable, setDeviceSpeechAvailable] = useState(false)
   const [speechVoices, setSpeechVoices] = useState([])
-  const [speechVoice, setSpeechVoice] = useState(() => localStorage.getItem('assistant-device-speech-voice') || '')
+  const [speechVoice, setSpeechVoice] = useState(() => (
+    localStorage.getItem('assistant-reply-voice') ||
+    localStorage.getItem('assistant-device-speech-voice') ||
+    (localStorage.getItem('assistant-speech-voice')
+      ? `gemini:${localStorage.getItem('assistant-speech-voice')}`
+      : 'device-default')
+  ))
   const [draft, setDraft] = useState(null)
   const [savingDraft, setSavingDraft] = useState(false)
   const [aiStatus, setAiStatus] = useState(null)
@@ -47,11 +69,17 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   const fileInputRef = useRef(null)
 
   useEffect(() => {
-    if (!window.speechSynthesis) return
+    if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) {
+      setSpeechVoice((current) => current.startsWith('gemini:') ? current : 'gemini:marin')
+      return
+    }
+    setDeviceSpeechAvailable(true)
     const updateVoices = () => {
       const voices = window.speechSynthesis.getVoices()
+      if (voices.length === 0) return
       setSpeechVoices(voices)
       setSpeechVoice((current) => {
+        if (current === 'device-default' || current.startsWith('gemini:')) return current
         if (voices.some((voice) => voice.voiceURI === current)) return current
         return voices.find((voice) => voice.default)?.voiceURI || voices[0]?.voiceURI || ''
       })
@@ -62,7 +90,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   }, [])
 
   useEffect(() => {
-    localStorage.setItem('assistant-device-speech-voice', speechVoice)
+    localStorage.setItem('assistant-reply-voice', speechVoice)
   }, [speechVoice])
 
   useEffect(() => {
@@ -241,11 +269,11 @@ export default function Assistant({ isAdmin, setTab, reload }) {
     }
   }
 
-  function playGeneratedSpeech(text, session) {
+  function playGeneratedSpeech(text, session, voice = 'marin') {
     api('/assistant/speech', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, voice: 'marin' }),
+      body: JSON.stringify({ text, voice }),
       responseType: 'blob',
     }).then((audioBlob) => {
       if (voiceSessionRef.current !== session || !voiceConversationRef.current) return
@@ -293,13 +321,20 @@ export default function Assistant({ isAdmin, setTab, reload }) {
   }
 
   function speakReply(text, session) {
+    const selectedVoice = speechVoiceRef.current
+    if (selectedVoice.startsWith('gemini:')) {
+      playGeneratedSpeech(text, session, selectedVoice.slice('gemini:'.length))
+      return
+    }
     if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) {
       playGeneratedSpeech(text, session)
       return
     }
     const utterance = new window.SpeechSynthesisUtterance(text)
-    const voice = window.speechSynthesis.getVoices()
-      .find((candidate) => candidate.voiceURI === speechVoiceRef.current)
+    const availableVoices = window.speechSynthesis.getVoices()
+    const voice = selectedVoice === 'device-default'
+      ? availableVoices.find((candidate) => candidate.default) || availableVoices[0]
+      : availableVoices.find((candidate) => candidate.voiceURI === selectedVoice)
     if (voice) utterance.voice = voice
     utterance.onend = () => continueVoiceSession(session)
     utterance.onerror = (event) => {
@@ -606,7 +641,7 @@ export default function Assistant({ isAdmin, setTab, reload }) {
               {aiStatus?.configured
                 ? 'Gemini is connected. Voice recordings, messages, files, and web searches are processed by Google Gemini.'
                 : 'Gemini is not connected. Set GEMINI_API_KEY on the backend to enable the AI assistant.'}
-              {' '}Voice replies use your device voice when supported; Gemini speech is used otherwise.
+              {' '}Device voices play promptly; Gemini voices are generated from the reply text and can take longer.
             </p>
             {attachments.length > 0 && (
               <div className="assistant-selected-files">
@@ -637,23 +672,31 @@ export default function Assistant({ isAdmin, setTab, reload }) {
             />
             <div>
               <label className="assistant-voice-picker">
-                <span>Device voice</span>
+                <span>Reply voice</span>
                 <select
-                  aria-label="Choose device voice"
+                  aria-label="Choose reply voice"
                   value={speechVoice}
                   onChange={(event) => {
                     setSpeechVoice(event.target.value)
-                    localStorage.setItem('assistant-device-speech-voice', event.target.value)
+                    localStorage.setItem('assistant-reply-voice', event.target.value)
                   }}
                   disabled={busy || transcribing}
                 >
-                  {speechVoices.length > 0
-                    ? speechVoices.map((voice) => (
-                      <option key={voice.voiceURI} value={voice.voiceURI}>
-                        {voice.name} ({voice.lang})
-                      </option>
-                    ))
-                    : <option value="">Default device voice</option>}
+                  {deviceSpeechAvailable && <option value="device-default">Device default (fast)</option>}
+                  {deviceSpeechAvailable && speechVoices.length > 0 && (
+                    <optgroup label="Installed device voices (fast)">
+                      {speechVoices.map((voice) => (
+                        <option key={voice.voiceURI} value={voice.voiceURI}>
+                          {voice.name} ({voice.lang})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  <optgroup label="Gemini AI voices (slower)">
+                    {GEMINI_SPEECH_VOICES.map(([value, label]) => (
+                      <option key={value} value={`gemini:${value}`}>{label}</option>
+                    ))}
+                  </optgroup>
                 </select>
               </label>
               <input
