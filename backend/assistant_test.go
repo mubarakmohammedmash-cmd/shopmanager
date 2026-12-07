@@ -102,6 +102,27 @@ func TestGeminiContentsSkipsAssistantWelcomeBeforeFirstUser(t *testing.T) {
 	}
 }
 
+func TestGeminiFunctionResponseWrapsListInObject(t *testing.T) {
+	response := geminiFunctionResponse([]map[string]any{{"name": "Tea", "stock": 4}})
+	encoded, err := json.Marshal(map[string]any{"functionResponse": map[string]any{
+		"name": "search_products", "response": response,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		FunctionResponse struct {
+			Response map[string]any `json:"response"`
+		} `json:"functionResponse"`
+	}
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := payload.FunctionResponse.Response["items"].([]any); !ok {
+		t.Fatalf("function response payload = %s, want response.items to be an array inside an object", encoded)
+	}
+}
+
 func TestAssistantChatFailureMessage(t *testing.T) {
 	tests := []struct {
 		name       string

@@ -290,7 +290,9 @@ func assistantChat(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				result = map[string]string{"error": err.Error()}
 			}
-			responseParts = append(responseParts, map[string]any{"functionResponse": map[string]any{"name": call.Name, "response": result}})
+			responseParts = append(responseParts, map[string]any{"functionResponse": map[string]any{
+				"name": call.Name, "response": geminiFunctionResponse(result),
+			}})
 		}
 		contents = append(contents, map[string]any{"role": "model", "parts": modelParts})
 		contents = append(contents, map[string]any{"role": "user", "parts": responseParts})
@@ -528,6 +530,23 @@ func geminiTools(role string) []map[string]any {
 		declarations = append(declarations, declaration)
 	}
 	return declarations
+}
+
+func geminiFunctionResponse(result any) map[string]any {
+	if items, ok := result.([]map[string]any); ok {
+		return map[string]any{"items": items}
+	}
+	if response, ok := result.(map[string]string); ok {
+		object := make(map[string]any, len(response))
+		for key, value := range response {
+			object[key] = value
+		}
+		return object
+	}
+	if response, ok := result.(map[string]any); ok {
+		return response
+	}
+	return map[string]any{"result": result}
 }
 
 func geminiCitations(response geminiResponse) []assistantCitation {
