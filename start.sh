@@ -37,22 +37,22 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-if [ -x "./backend/app" ]; then
-    if [ "$use_process_groups" = true ]; then
-        setsid bash -c 'cd backend && exec ./app' &
-    else
-        (cd backend && exec ./app) &
-    fi
-    backend_pid=$!
-elif command -v go >/dev/null 2>&1; then
+if command -v go >/dev/null 2>&1; then
     if [ "$use_process_groups" = true ]; then
         setsid bash -c 'cd backend && exec go run .' &
     else
         (cd backend && exec go run .) &
     fi
     backend_pid=$!
+elif [ -x "./backend/app" ]; then
+    if [ "$use_process_groups" = true ]; then
+        setsid bash -c 'cd backend && exec ./app' &
+    else
+        (cd backend && exec ./app) &
+    fi
+    backend_pid=$!
 else
-    echo "Error: Neither prebuilt './backend/app' nor 'go' compiler found." >&2
+    echo "Error: Neither 'go' compiler nor prebuilt './backend/app' found." >&2
     exit 1
 fi
 
