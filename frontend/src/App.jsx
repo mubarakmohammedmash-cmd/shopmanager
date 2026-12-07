@@ -7,7 +7,6 @@ import ReportsScreen from './Reports.jsx'
 import UsersScreen from './Users.jsx'
 import SuperAdminScreen from './SuperAdmin.jsx'
 import StoreScreen from './Store.jsx'
-import Assistant from './Assistant.jsx'
 
 const ADMIN_TABS = [
   ['dashboard', 'Dashboard'],
@@ -188,7 +187,6 @@ export default function App({ user, onLogout, onStoreNameChange }) {
       </div>
 
       {message && <div className={'toast ' + message.type}>{message.text}</div>}
-      <Assistant isAdmin={isAdmin} setTab={setTab} reload={load} />
     </div>
   )
 }

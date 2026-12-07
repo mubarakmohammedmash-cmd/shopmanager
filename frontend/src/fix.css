@@ -252,34 +252,6 @@ p {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .assistant {
-    right: max(8px, env(safe-area-inset-right));
-    bottom: max(8px, env(safe-area-inset-bottom));
-    left: max(8px, env(safe-area-inset-left));
-    align-items: stretch;
-  }
-
-  .assistant-launcher {
-    align-self: flex-end;
-  }
-
-  .assistant-panel {
-    width: 100%;
-    max-height: min(72dvh, 640px);
-  }
-
-  .assistant-messages {
-    min-height: 100px;
-    padding: 10px;
-  }
-
-  .assistant-composer {
-    padding: 10px;
-  }
-
-  .assistant-composer > div button {
-    flex: 1 1 calc(50% - 8px);
-  }
 }
 
 @media (max-width: 380px) {

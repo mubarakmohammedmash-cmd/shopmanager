@@ -129,9 +129,6 @@ func main() {
 	mux.HandleFunc("POST /sales/{id}/void", voidSaleV2)
 	mux.HandleFunc("GET /reports/range", rangeReport)
 	mux.HandleFunc("GET /reports/export", exportCSV)
-	mux.HandleFunc("GET /assistant/status", assistantStatus)
-	mux.HandleFunc("POST /assistant/chat", assistantChat)
-
 	registerAuthRoutes(mux)
 
 	// CORS and authentication middleware.
