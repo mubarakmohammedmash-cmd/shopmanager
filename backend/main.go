@@ -63,6 +63,19 @@ func configuredDBPath() (string, error) {
 	return dbPath, nil
 }
 
+func configureDBPool(conn *sql.DB, isTurso bool) {
+	if isTurso {
+		// Turso/hranaV2 streams do not report closed streams via ResetSession, so
+		// avoid pooling idle connections across requests.
+		conn.SetMaxOpenConns(4)
+		conn.SetMaxIdleConns(0)
+		conn.SetConnMaxLifetime(30 * time.Second)
+		return
+	}
+	conn.SetMaxOpenConns(1)
+	conn.SetMaxIdleConns(1)
+}
+
 func main() {
 	var err error
 
@@ -81,8 +94,7 @@ func main() {
 		log.Fatal("Failed to open database: ", err)
 	}
 
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
+	configureDBPool(db, tursoURL != "")
 
 	if err := db.Ping(); err != nil {
 		log.Fatal("Failed to connect to database: ", err)
@@ -197,6 +209,11 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		log.Printf("Failed to encode JSON response: %v", err)
 	}
+}
+
+func writeDatabaseFailure(w http.ResponseWriter, endpoint string, err error) {
+	log.Printf("Database request failed (%s): %v", endpoint, err)
+	http.Error(w, "Data is temporarily unavailable. Please try again shortly.", http.StatusServiceUnavailable)
 }
 
 func queryProducts(storeID int64, condition string) ([]Product, error) {

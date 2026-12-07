@@ -113,53 +113,54 @@ func rangeReport(w http.ResponseWriter, r *http.Request) {
 
 	var revenue, profit, expenses int64
 	var count, voided int
-	err := db.QueryRow(`SELECT
+	var products, top []TopProduct
+	var pays []PaymentTotal
+	var days []DayTotal
+	var cashReceived, transferReceived, posReceived, changePaid int64
+	err := retryDatabaseRead("GET /reports/range", func() error {
+		revenue, profit, expenses, count, voided = 0, 0, 0, 0, 0
+		cashReceived, transferReceived, posReceived, changePaid = 0, 0, 0, 0
+		products, top, pays, days = nil, nil, nil, nil
+		err := db.QueryRow(`SELECT
 			COALESCE(SUM(si.qty * si.unit_price), 0),
 			COALESCE(SUM(si.qty * (si.unit_price - si.unit_cost)), 0),
 			COUNT(DISTINCT s.id)
 		FROM sales s JOIN sale_items si ON si.sale_id = s.id
 		WHERE s.status = 'completed' AND s.store_id = ?
 		AND date(s.created_at, '+1 hour') BETWEEN ? AND ?`,
-		storeID, from, to).Scan(&revenue, &profit, &count)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	err = db.QueryRow(`SELECT COALESCE(SUM(amount), 0) FROM expenses
+			storeID, from, to).Scan(&revenue, &profit, &count)
+		if err != nil {
+			return err
+		}
+		err = db.QueryRow(`SELECT COALESCE(SUM(amount), 0) FROM expenses
 		WHERE status = 'approved'
 		AND date(created_at, '+1 hour') BETWEEN ? AND ? AND store_id = ?`, from, to, storeID).Scan(&expenses)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	err = db.QueryRow(`SELECT COUNT(*) FROM sales
+		if err != nil {
+			return err
+		}
+		err = db.QueryRow(`SELECT COUNT(*) FROM sales
 		WHERE status = 'voided' AND date(created_at, '+1 hour') BETWEEN ? AND ? AND store_id = ?`, from, to, storeID).Scan(&voided)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	products, err := productsInRange(storeID, from, to)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	top := products
-	if len(top) > 10 {
-		top = top[:10]
-	}
-	pays, err := paymentsInRange(storeID, from, to)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	days, err := daysInRange(storeID, from, to)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
+		if err != nil {
+			return err
+		}
+		products, err = productsInRange(storeID, from, to)
+		if err != nil {
+			return err
+		}
+		top = products
+		if len(top) > 10 {
+			top = top[:10]
+		}
+		pays, err = paymentsInRange(storeID, from, to)
+		if err != nil {
+			return err
+		}
+		days, err = daysInRange(storeID, from, to)
+		if err != nil {
+			return err
+		}
 
-	var cashReceived, transferReceived, posReceived, changePaid int64
-	err = db.QueryRow(`SELECT
+		return db.QueryRow(`SELECT
 		COALESCE(SUM(CASE WHEN p.payment_method = 'cash' THEN p.amount ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN p.payment_method = 'transfer' THEN p.amount ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN p.payment_method = 'pos' THEN p.amount ELSE 0 END), 0),
@@ -168,9 +169,10 @@ func rangeReport(w http.ResponseWriter, r *http.Request) {
 		JOIN sales s ON s.id = p.sale_id
 		WHERE s.status = 'completed' AND date(p.created_at, '+1 hour') BETWEEN ? AND ?
 		AND s.store_id = ?`,
-		from, to, storeID).Scan(&cashReceived, &transferReceived, &posReceived, &changePaid)
+			from, to, storeID).Scan(&cashReceived, &transferReceived, &posReceived, &changePaid)
+	})
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		writeDatabaseFailure(w, "GET /reports/range", err)
 		return
 	}
 
@@ -210,7 +212,14 @@ func exportCSV(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "dates must look like 2026-10-01, and from must not be after to", 400)
 		return
 	}
-	rows, err := db.Query(`SELECT s.id, s.created_at, s.total,
+	type exportRow struct {
+		id, total, profit              int64
+		created, items, method, status string
+	}
+	var exportRows []exportRow
+	err := retryDatabaseRead("GET /reports/export", func() error {
+		exportRows = nil
+		rows, err := db.Query(`SELECT s.id, s.created_at, s.total,
 			SUM(si.qty * (si.unit_price - si.unit_cost)),
 			GROUP_CONCAT(p.name || ' x' || si.qty, ', '),
 			s.payment_method, s.status
@@ -219,30 +228,37 @@ func exportCSV(w http.ResponseWriter, r *http.Request) {
 		JOIN products p ON p.id = si.product_id
 		WHERE s.store_id = ? AND date(s.created_at, '+1 hour') BETWEEN ? AND ?
 		GROUP BY s.id ORDER BY s.id`, storeID, from, to)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var row exportRow
+			if err := rows.Scan(&row.id, &row.created, &row.total, &row.profit, &row.items, &row.method, &row.status); err != nil {
+				return err
+			}
+			exportRows = append(exportRows, row)
+		}
+		return rows.Err()
+	})
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		writeDatabaseFailure(w, "GET /reports/export", err)
 		return
 	}
-	defer rows.Close()
 
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="sales-%s-to-%s.csv"`, from, to))
 	cw := csv.NewWriter(w)
 	cw.Write([]string{"Receipt", "Date and time (Lagos)", "Items", "Paid by", "Status", "Total (NGN)", "Profit (NGN)"})
-	for rows.Next() {
-		var id, total, profit int64
-		var created, items, method, status string
-		if err := rows.Scan(&id, &created, &total, &profit, &items, &method, &status); err != nil {
-			break
-		}
-		shown := created
-		if t, err := time.Parse("2006-01-02 15:04:05", created); err == nil {
+	for _, row := range exportRows {
+		shown := row.created
+		if t, err := time.Parse("2006-01-02 15:04:05", row.created); err == nil {
 			shown = t.Add(time.Hour).Format("2006-01-02 15:04")
 		}
 		cw.Write([]string{
-			fmt.Sprint(id), shown, safeCell(items), method, status,
-			fmt.Sprintf("%.2f", float64(total)/100),
-			fmt.Sprintf("%.2f", float64(profit)/100),
+			fmt.Sprint(row.id), shown, safeCell(row.items), row.method, row.status,
+			fmt.Sprintf("%.2f", float64(row.total)/100),
+			fmt.Sprintf("%.2f", float64(row.profit)/100),
 		})
 	}
 	cw.Flush()

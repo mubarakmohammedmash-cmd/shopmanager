@@ -1,6 +1,107 @@
 package main
 
-import "testing"
+import (
+	"database/sql"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestRetryDatabaseReadAfterClosedStream(t *testing.T) {
+	previousDB := db
+	testDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db = testDB
+	t.Cleanup(func() {
+		db = previousDB
+		_ = testDB.Close()
+	})
+
+	calls := 0
+	err = retryDatabaseRead("GET /products", func() error {
+		calls++
+		if calls == 1 {
+			return errors.New("failed to execute sql: stream is closed")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("read attempts = %d, want 2", calls)
+	}
+}
+
+func TestWriteDatabaseFailureHidesDriverDetails(t *testing.T) {
+	response := httptest.NewRecorder()
+	writeDatabaseFailure(response, "GET /products", errors.New("stream is closed: private detail"))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+	}
+	if strings.Contains(response.Body.String(), "private detail") {
+		t.Fatalf("response exposed database error: %q", response.Body.String())
+	}
+}
+
+func TestIsRetryableDatabaseError(t *testing.T) {
+	for _, msg := range []string{
+		"failed to execute sql: stream is closed",
+		"error code STREAM_EXPIRED: stream expired",
+	} {
+		if !isRetryableDatabaseError(errors.New(msg)) {
+			t.Fatalf("%q should be retryable", msg)
+		}
+	}
+	for _, err := range []error{
+		sql.ErrNoRows,
+		errors.New("no such table: products"),
+	} {
+		if isRetryableDatabaseError(err) {
+			t.Fatalf("%v should not be retried", err)
+		}
+	}
+}
+
+func TestConfigureDBPoolDisablesIdlePoolingForTurso(t *testing.T) {
+	tursoDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tursoDB.Close()
+
+	configureDBPool(tursoDB, true)
+	if stats := tursoDB.Stats(); stats.MaxOpenConnections != 4 {
+		t.Fatalf("Turso MaxOpenConnections = %d, want 4", stats.MaxOpenConnections)
+	}
+	if err := tursoDB.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	if idle := tursoDB.Stats().Idle; idle != 0 {
+		t.Fatalf("Turso idle connections after query = %d, want 0", idle)
+	}
+
+	localDB, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localDB.Close()
+
+	configureDBPool(localDB, false)
+	if stats := localDB.Stats(); stats.MaxOpenConnections != 1 {
+		t.Fatalf("SQLite MaxOpenConnections = %d, want 1", stats.MaxOpenConnections)
+	}
+	if err := localDB.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	if idle := localDB.Stats().Idle; idle != 1 {
+		t.Fatalf("SQLite idle connections after query = %d, want 1", idle)
+	}
+}
 
 func TestConfiguredDBPath(t *testing.T) {
 	tests := []struct {

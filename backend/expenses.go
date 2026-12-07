@@ -166,13 +166,6 @@ func listExpenses(w http.ResponseWriter, r *http.Request) {
 
 	query += ` ORDER BY id DESC LIMIT 200`
 
-	rows, err := db.Query(query, args...)
-	if err != nil {
-		http.Error(w, "Could not load expenses", http.StatusInternalServerError)
-		return
-	}
-	defer rows.Close()
-
 	type expenseRecord struct {
 		ID                  int64  `json:"id"`
 		Description         string `json:"description"`
@@ -190,32 +183,39 @@ func listExpenses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	out := []expenseRecord{}
-
-	for rows.Next() {
-		var e expenseRecord
-		if err := rows.Scan(
-			&e.ID,
-			&e.Description,
-			&e.Amount,
-			&e.CreatedAt,
-			&e.SubmittedBy,
-			&e.SubmittedByName,
-			&e.PaymentSource,
-			&e.Status,
-			&e.ReviewedBy,
-			&e.ReviewedAt,
-			&e.ReviewNote,
-			&e.ReimbursementStatus,
-			&e.ReimbursedAt,
-		); err != nil {
-			http.Error(w, "Could not read expenses", http.StatusInternalServerError)
-			return
+	err := retryDatabaseRead("GET /expenses", func() error {
+		out = []expenseRecord{}
+		rows, err := db.Query(query, args...)
+		if err != nil {
+			return err
 		}
-		out = append(out, e)
-	}
+		defer rows.Close()
+		for rows.Next() {
+			var e expenseRecord
+			if err := rows.Scan(
+				&e.ID,
+				&e.Description,
+				&e.Amount,
+				&e.CreatedAt,
+				&e.SubmittedBy,
+				&e.SubmittedByName,
+				&e.PaymentSource,
+				&e.Status,
+				&e.ReviewedBy,
+				&e.ReviewedAt,
+				&e.ReviewNote,
+				&e.ReimbursementStatus,
+				&e.ReimbursedAt,
+			); err != nil {
+				return err
+			}
+			out = append(out, e)
+		}
+		return rows.Err()
+	})
 
-	if err := rows.Err(); err != nil {
-		http.Error(w, "Could not read expenses", http.StatusInternalServerError)
+	if err != nil {
+		writeDatabaseFailure(w, "GET /expenses", err)
 		return
 	}
 

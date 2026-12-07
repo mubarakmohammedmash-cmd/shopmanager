@@ -346,9 +346,14 @@ func userCount() (int, error) {
 }
 
 func authStatus(w http.ResponseWriter, r *http.Request) {
-	n, err := userCount()
+	var n int
+	err := retryDatabaseRead("GET /auth/status", func() error {
+		var err error
+		n, err = userCount()
+		return err
+	})
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		writeDatabaseFailure(w, "GET /auth/status", err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"setup_needed": n == 0, "signup_enabled": true})
@@ -441,13 +446,19 @@ func login(w http.ResponseWriter, r *http.Request) {
 	var u authUser
 	var hash string
 	var active int
-	err := db.QueryRow(`SELECT u.id, u.username, u.role, u.password_hash, u.active, u.store_id, s.name
-		FROM users u JOIN stores s ON s.id = u.store_id WHERE u.username = ?`,
-		name).Scan(&u.ID, &u.Username, &u.Role, &hash, &active, &u.StoreID, &u.StoreName)
+	err := retryDatabaseRead("POST /auth/login", func() error {
+		return db.QueryRow(`SELECT u.id, u.username, u.role, u.password_hash, u.active, u.store_id, s.name
+			FROM users u JOIN stores s ON s.id = u.store_id WHERE u.username = ?`,
+			name).Scan(&u.ID, &u.Username, &u.Role, &hash, &active, &u.StoreID, &u.StoreName)
+	})
 	if err != nil {
-		checkPassword(dummyHash, in.Password)
-		recordFail(key)
-		http.Error(w, "wrong username or password", 401)
+		if errors.Is(err, sql.ErrNoRows) {
+			checkPassword(dummyHash, in.Password)
+			recordFail(key)
+			http.Error(w, "wrong username or password", 401)
+			return
+		}
+		writeDatabaseFailure(w, "POST /auth/login", err)
 		return
 	}
 	if active != 1 || !checkPassword(hash, in.Password) {
@@ -457,9 +468,14 @@ func login(w http.ResponseWriter, r *http.Request) {
 	}
 	clearFails(key)
 	u = applyConfiguredRole(u)
-	token, err := issueSession(u.ID)
+	var token string
+	err = retryDatabaseRead("POST /auth/login (session)", func() error {
+		var err error
+		token, err = issueSession(u.ID)
+		return err
+	})
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		writeDatabaseFailure(w, "POST /auth/login", err)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"token": token, "user": u})
@@ -475,9 +491,13 @@ func me(w http.ResponseWriter, r *http.Request) {
 }
 
 func getStore(w http.ResponseWriter, r *http.Request) {
+	storeID := currentUser(r).StoreID
 	var storeName string
-	if err := db.QueryRow(`SELECT name FROM stores WHERE id = ?`, currentUser(r).StoreID).Scan(&storeName); err != nil {
-		http.Error(w, err.Error(), 500)
+	err := retryDatabaseRead("GET /store", func() error {
+		return db.QueryRow(`SELECT name FROM stores WHERE id = ?`, storeID).Scan(&storeName)
+	})
+	if err != nil {
+		writeDatabaseFailure(w, "GET /store", err)
 		return
 	}
 	writeJSON(w, 200, map[string]string{"store_name": storeName})
@@ -513,22 +533,29 @@ type UserRow struct {
 }
 
 func listUsers(w http.ResponseWriter, r *http.Request) {
-	rows, err := db.Query(`SELECT id, username, role, active, created_at FROM users WHERE store_id = ? ORDER BY id`, currentUser(r).StoreID)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	defer rows.Close()
-	out := []UserRow{}
-	for rows.Next() {
-		var u UserRow
-		var active int
-		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &active, &u.CreatedAt); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
+	storeID := currentUser(r).StoreID
+	var out []UserRow
+	err := retryDatabaseRead("GET /users", func() error {
+		out = []UserRow{}
+		rows, err := db.Query(`SELECT id, username, role, active, created_at FROM users WHERE store_id = ? ORDER BY id`, storeID)
+		if err != nil {
+			return err
 		}
-		u.Active = active == 1
-		out = append(out, u)
+		defer rows.Close()
+		for rows.Next() {
+			var u UserRow
+			var active int
+			if err := rows.Scan(&u.ID, &u.Username, &u.Role, &active, &u.CreatedAt); err != nil {
+				return err
+			}
+			u.Active = active == 1
+			out = append(out, u)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		writeDatabaseFailure(w, "GET /users", err)
+		return
 	}
 	writeJSON(w, 200, out)
 }
@@ -703,64 +730,64 @@ type SuperAdminSummary struct {
 
 func superAdminSummary(w http.ResponseWriter, r *http.Request) {
 	var summary SuperAdminSummary
-	if err := db.QueryRow(`SELECT COUNT(*) FROM stores`).Scan(&summary.Stores); err != nil {
-		http.Error(w, "failed to load stores", http.StatusInternalServerError)
-		return
-	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&summary.Users); err != nil {
-		http.Error(w, "failed to load users", http.StatusInternalServerError)
-		return
-	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE active = 1`).Scan(&summary.ActiveUsers); err != nil {
-		http.Error(w, "failed to load active users", http.StatusInternalServerError)
-		return
-	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM sales`).Scan(&summary.Sales); err != nil {
-		http.Error(w, "failed to load sales", http.StatusInternalServerError)
-		return
-	}
-	if err := db.QueryRow(`SELECT COALESCE(SUM(total), 0) FROM sales`).Scan(&summary.RevenueKobo); err != nil {
-		http.Error(w, "failed to load revenue", http.StatusInternalServerError)
-		return
-	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM products`).Scan(&summary.Products); err != nil {
-		http.Error(w, "failed to load products", http.StatusInternalServerError)
-		return
-	}
-	if err := db.QueryRow(`SELECT COUNT(*) FROM products WHERE stock <= low_stock_level`).Scan(&summary.LowStock); err != nil {
-		http.Error(w, "failed to load low stock", http.StatusInternalServerError)
+	err := retryDatabaseRead("GET /superadmin/summary", func() error {
+		summary = SuperAdminSummary{}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM stores`).Scan(&summary.Stores); err != nil {
+			return err
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&summary.Users); err != nil {
+			return err
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM users WHERE active = 1`).Scan(&summary.ActiveUsers); err != nil {
+			return err
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sales`).Scan(&summary.Sales); err != nil {
+			return err
+		}
+		if err := db.QueryRow(`SELECT COALESCE(SUM(total), 0) FROM sales`).Scan(&summary.RevenueKobo); err != nil {
+			return err
+		}
+		if err := db.QueryRow(`SELECT COUNT(*) FROM products`).Scan(&summary.Products); err != nil {
+			return err
+		}
+		return db.QueryRow(`SELECT COUNT(*) FROM products WHERE stock <= low_stock_level`).Scan(&summary.LowStock)
+	})
+	if err != nil {
+		writeDatabaseFailure(w, "GET /superadmin/summary", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, summary)
 }
 
 func listAllUsers(w http.ResponseWriter, r *http.Request) {
-	rows, err := db.Query(`SELECT u.id, u.username, u.role, s.id, s.name, u.active, u.created_at
+	var users []SuperAdminUserRow
+	err := retryDatabaseRead("GET /superadmin/users", func() error {
+		users = []SuperAdminUserRow{}
+		rows, err := db.Query(`SELECT u.id, u.username, u.role, s.id, s.name, u.active, u.created_at
 		FROM users u JOIN stores s ON s.id = u.store_id
 		ORDER BY s.name, u.username`)
-	if err != nil {
-		http.Error(w, "failed to load users", http.StatusInternalServerError)
-		return
-	}
-	defer rows.Close()
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
 
-	users := []SuperAdminUserRow{}
-	for rows.Next() {
-		var user SuperAdminUserRow
-		var active int
-		if err := rows.Scan(&user.ID, &user.Username, &user.Role, &user.StoreID, &user.StoreName, &active, &user.CreatedAt); err != nil {
-			http.Error(w, "failed to load users", http.StatusInternalServerError)
-			return
+		superAdminUsername := configuredSuperAdminUsername()
+		for rows.Next() {
+			var user SuperAdminUserRow
+			var active int
+			if err := rows.Scan(&user.ID, &user.Username, &user.Role, &user.StoreID, &user.StoreName, &active, &user.CreatedAt); err != nil {
+				return err
+			}
+			user.Active = active == 1
+			if superAdminUsername != "" && strings.EqualFold(user.Username, superAdminUsername) {
+				user.Role = "super_admin"
+			}
+			users = append(users, user)
 		}
-		user.Active = active == 1
-		if strings.EqualFold(user.Username, configuredSuperAdminUsername()) &&
-			configuredSuperAdminUsername() != "" {
-			user.Role = "super_admin"
-		}
-		users = append(users, user)
-	}
-	if err := rows.Err(); err != nil {
-		http.Error(w, "failed to load users", http.StatusInternalServerError)
+		return rows.Err()
+	})
+	if err != nil {
+		writeDatabaseFailure(w, "GET /superadmin/users", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, users)
@@ -858,12 +885,18 @@ type RepProduct struct {
 
 // Managers get cost prices. Reps never receive them.
 func listProductsV2(w http.ResponseWriter, r *http.Request) {
-	products, err := queryProducts(currentUser(r).StoreID, "")
+	u := currentUser(r)
+	var products []Product
+	err := retryDatabaseRead("GET /products", func() error {
+		var err error
+		products, err = queryProducts(u.StoreID, "")
+		return err
+	})
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		writeDatabaseFailure(w, "GET /products", err)
 		return
 	}
-	if currentUser(r).Role == "admin" {
+	if u.Role == "admin" {
 		writeJSON(w, 200, products)
 		return
 	}
@@ -1250,24 +1283,26 @@ func outstandingSales(w http.ResponseWriter, r *http.Request) {
 		args = append(args, u.ID)
 	}
 	q += ` ORDER BY s.created_at DESC, s.id DESC`
-	rows, err := db.Query(q, args...)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	defer rows.Close()
-	out := []OutstandingSale{}
-	for rows.Next() {
-		var s OutstandingSale
-		if err := rows.Scan(&s.ID, &s.CreatedAt, &s.Customer, &s.Total,
-			&s.Paid, &s.Balance, &s.SoldBy); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
+	var out []OutstandingSale
+	err := retryDatabaseRead("GET /sales/outstanding", func() error {
+		out = []OutstandingSale{}
+		rows, err := db.Query(q, args...)
+		if err != nil {
+			return err
 		}
-		out = append(out, s)
-	}
-	if err := rows.Err(); err != nil {
-		http.Error(w, err.Error(), 500)
+		defer rows.Close()
+		for rows.Next() {
+			var s OutstandingSale
+			if err := rows.Scan(&s.ID, &s.CreatedAt, &s.Customer, &s.Total,
+				&s.Paid, &s.Balance, &s.SoldBy); err != nil {
+				return err
+			}
+			out = append(out, s)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		writeDatabaseFailure(w, "GET /sales/outstanding", err)
 		return
 	}
 	writeJSON(w, 200, out)
@@ -1371,7 +1406,10 @@ func mySalesSummary(w http.ResponseWriter, r *http.Request) {
 	var cashReceived, transferReceived, posReceived int64
 	var changePaid int64
 
-	err := db.QueryRow(`
+	err := retryDatabaseRead("GET /sales/my-summary", func() error {
+		revenue, transactions, units = 0, 0, 0
+		cashReceived, transferReceived, posReceived, changePaid = 0, 0, 0, 0
+		err := db.QueryRow(`
         SELECT
             COALESCE(SUM(CASE WHEN s.status = 'completed'
                 THEN si.qty * si.unit_price ELSE 0 END), 0),
@@ -1383,12 +1421,11 @@ func mySalesSummary(w http.ResponseWriter, r *http.Request) {
         WHERE s.user_id = ? AND s.store_id = ?
           AND date(s.created_at, '+1 hour') = date('now', '+1 hour')
     `, u.ID, u.StoreID).Scan(&revenue, &transactions, &units)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
+		if err != nil {
+			return err
+		}
 
-	err = db.QueryRow(`
+		return db.QueryRow(`
         SELECT
             COALESCE(SUM(CASE WHEN p.payment_method = 'cash'
                 THEN p.amount ELSE 0 END), 0),
@@ -1403,10 +1440,11 @@ func mySalesSummary(w http.ResponseWriter, r *http.Request) {
           AND s.status = 'completed'
           AND date(p.created_at, '+1 hour') = date('now', '+1 hour')
     `, u.ID, u.StoreID).Scan(
-		&cashReceived, &transferReceived, &posReceived, &changePaid,
-	)
+			&cashReceived, &transferReceived, &posReceived, &changePaid,
+		)
+	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		writeDatabaseFailure(w, "GET /sales/my-summary", err)
 		return
 	}
 
@@ -1449,27 +1487,33 @@ func salesHistoryV2(w http.ResponseWriter, r *http.Request) {
 	}
 	q += ` GROUP BY s.id ORDER BY s.id DESC LIMIT 100`
 
-	rows, err := db.Query(q, args...)
+	var out []HistoryRow
+	err := retryDatabaseRead("GET /sales/history", func() error {
+		out = []HistoryRow{}
+		rows, err := db.Query(q, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var h HistoryRow
+			var profit int64
+			if err := rows.Scan(&h.ID, &h.CreatedAt, &h.Total, &profit, &h.Items,
+				&h.PaymentMethod, &h.Status, &h.SoldBy, &h.VoidedBy,
+				&h.CustomerName, &h.Paid, &h.Balance); err != nil {
+				return err
+			}
+			if u.Role == "admin" {
+				p := profit
+				h.Profit = &p
+			}
+			out = append(out, h)
+		}
+		return rows.Err()
+	})
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		writeDatabaseFailure(w, "GET /sales/history", err)
 		return
-	}
-	defer rows.Close()
-	out := []HistoryRow{}
-	for rows.Next() {
-		var h HistoryRow
-		var profit int64
-		if err := rows.Scan(&h.ID, &h.CreatedAt, &h.Total, &profit, &h.Items,
-			&h.PaymentMethod, &h.Status, &h.SoldBy, &h.VoidedBy,
-			&h.CustomerName, &h.Paid, &h.Balance); err != nil {
-			http.Error(w, err.Error(), 500)
-			return
-		}
-		if u.Role == "admin" {
-			p := profit
-			h.Profit = &p
-		}
-		out = append(out, h)
 	}
 	writeJSON(w, 200, out)
 }
