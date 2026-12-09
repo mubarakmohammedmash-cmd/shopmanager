@@ -107,6 +107,7 @@ func TestConfiguredDBPath(t *testing.T) {
 	tests := []struct {
 		name    string
 		render  string
+		flyApp  string
 		path    string
 		want    string
 		wantErr bool
@@ -117,11 +118,16 @@ func TestConfiguredDBPath(t *testing.T) {
 		{name: "render rejects relative path", render: "true", path: "shop.db", wantErr: true},
 		{name: "render rejects path outside disk mount", render: "true", path: "/tmp/shop.db", wantErr: true},
 		{name: "render accepts absolute mounted path", render: "true", path: "/var/data/shop.db", want: "/var/data/shop.db"},
+		{name: "fly requires persistent path", flyApp: "shopmanager", wantErr: true},
+		{name: "fly rejects relative path", flyApp: "shopmanager", path: "shop.db", wantErr: true},
+		{name: "fly rejects path outside disk mount", flyApp: "shopmanager", path: "/tmp/shop.db", wantErr: true},
+		{name: "fly accepts absolute mounted path", flyApp: "shopmanager", path: "/var/data/shop.db", want: "/var/data/shop.db"},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("RENDER", test.render)
+			t.Setenv("FLY_APP_NAME", test.flyApp)
 			t.Setenv("DB_PATH", test.path)
 
 			got, err := configuredDBPath()

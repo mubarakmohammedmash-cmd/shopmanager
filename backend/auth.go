@@ -274,6 +274,10 @@ func requiredRole(r *http.Request) string {
 		return "any"
 	case m == "POST" && p == "/auth/logout":
 		return "any"
+	case m == "GET" && p == "/assistant/status":
+		return "public"
+	case m == "POST" && p == "/assistant/chat":
+		return "any"
 	case m == "GET" && p == "/products":
 		return "any"
 	case m == "POST" && p == "/sales":

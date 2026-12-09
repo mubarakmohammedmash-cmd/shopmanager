@@ -7,6 +7,7 @@ import ReportsScreen from './Reports.jsx'
 import UsersScreen from './Users.jsx'
 import SuperAdminScreen from './SuperAdmin.jsx'
 import StoreScreen from './Store.jsx'
+import Assistant from './Assistant.jsx'
 
 const ADMIN_TABS = [
   ['dashboard', 'Dashboard'],
@@ -17,12 +18,14 @@ const ADMIN_TABS = [
   ['expenses', 'Expenses'],
   ['store', 'Store'],
   ['users', 'Staff'],
+  ['assistant', 'AI Copilot'],
 ]
 const REP_TABS = [
   ['rep-dashboard', 'Dashboard'],
   ['sale', 'New sale'],
   ['history', 'My sales'],
   ['expenses', 'Expenses'],
+  ['assistant', 'AI Copilot'],
 ]
 
 const SUPER_ADMIN_TAB = ['superadmin', 'Super admin']
@@ -184,6 +187,7 @@ export default function App({ user, onLogout, onStoreNameChange }) {
         )}
         {tab === 'store' && isAdmin && <StoreScreen notify={notify} onStoreNameChange={onStoreNameChange} />}
         {tab === 'users' && isAdmin && <UsersScreen notify={notify} currentUserId={user.id} />}
+        {tab === 'assistant' && <Assistant />}
       </div>
 
       {message && <div className={'toast ' + message.type}>{message.text}</div>}

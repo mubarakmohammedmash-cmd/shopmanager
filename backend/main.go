@@ -45,13 +45,14 @@ var (
 
 func configuredDBPath() (string, error) {
 	dbPath := strings.TrimSpace(os.Getenv("DB_PATH"))
+	persistentHost := strings.EqualFold(os.Getenv("RENDER"), "true") || strings.TrimSpace(os.Getenv("FLY_APP_NAME")) != ""
 	if dbPath == "" {
-		if strings.EqualFold(os.Getenv("RENDER"), "true") {
+		if persistentHost {
 			return "", errors.New("DB_PATH must point to a file under the persistent disk mount /var/data (for example, /var/data/shop.db)")
 		}
 		return "shop.db", nil
 	}
-	if strings.EqualFold(os.Getenv("RENDER"), "true") {
+	if persistentHost {
 		cleanPath := filepath.Clean(dbPath)
 		relativePath, err := filepath.Rel("/var/data", cleanPath)
 		if err != nil || relativePath == "." || relativePath == ".." ||
@@ -142,6 +143,7 @@ func main() {
 	mux.HandleFunc("GET /reports/range", rangeReport)
 	mux.HandleFunc("GET /reports/export", exportCSV)
 	registerAuthRoutes(mux)
+	registerAssistantRoutes(mux)
 
 	// CORS and authentication middleware.
 	handler := cors(stripAPI(withAuth(mux)))
